@@ -6,38 +6,50 @@ import { BASE_PATH } from '@/lib/base-path';
 import { Dock } from './dock';
 import { LogOutIcon } from './icons';
 
-function detectAutoMobile() {
+function detectPhoneDevice(rawW: number) {
   if (typeof window === 'undefined') return false;
-  const w = window.innerWidth || document.documentElement.clientWidth || 1024;
   const sw = Math.min(window.screen.width || 9999, window.screen.height || 9999);
   const coarse = Boolean(window.matchMedia && (window.matchMedia('(pointer: coarse)').matches || window.matchMedia('(any-pointer: coarse)').matches));
   const fine = Boolean(window.matchMedia && window.matchMedia('(pointer: fine)').matches);
   const ua = /Android|iPhone|iPod|Mobile|HarmonyOS|MicroMessenger/i.test(navigator.userAgent || '');
-  return w <= 768 || ua || (coarse && !fine && (sw <= 600 || w <= 1080));
+  return ua || (coarse && !fine && (sw <= 600 || rawW <= 1080));
 }
 
 export function Shell({ children }: { children: React.ReactNode }) {
   const { me, logout } = useAuth();
   const [view, setView] = useState<'mobile' | 'desktop'>('desktop');
-  const [desktopSiteWarn, setDesktopSiteWarn] = useState<number>(0);
 
   const syncView = useCallback(() => {
+    const el = document.documentElement;
+    if (el.style.zoom) el.style.zoom = '';
+    const rawW = window.innerWidth || el.clientWidth || 1024;
+    const isPhone = detectPhoneDevice(rawW);
+    const autoMob = rawW <= 768 || isPhone;
     let mode = '';
     try { mode = localStorage.getItem('agy-view-mode') || ''; } catch { /* ignore */ }
-    const next: 'mobile' | 'desktop' = mode === 'mobile' ? 'mobile' : mode === 'desktop' ? 'desktop' : (detectAutoMobile() ? 'mobile' : 'desktop');
-    document.documentElement.dataset.view = next;
-    const w = window.innerWidth || document.documentElement.clientWidth || 0;
-    const warned = next === 'mobile' && w > 768;
-    if (warned) document.documentElement.dataset.desktopSite = '1';
-    else delete document.documentElement.dataset.desktopSite;
+    const next: 'mobile' | 'desktop' = mode === 'mobile' ? 'mobile' : mode === 'desktop' ? 'desktop' : (autoMob ? 'mobile' : 'desktop');
+    el.dataset.view = next;
+    if (next === 'mobile' && rawW > 768 && isPhone) {
+      const sw = Math.min(window.screen.width || 9999, window.screen.height || 9999);
+      const targetW = sw >= 320 && sw <= 480 ? sw : 390;
+      const z = Math.min(2.65, Math.max(1.35, Math.round((rawW / targetW) * 1000) / 1000));
+      el.style.zoom = String(z);
+      el.dataset.desktopSite = '1';
+    } else {
+      el.style.zoom = '';
+      delete el.dataset.desktopSite;
+    }
     setView(next);
-    setDesktopSiteWarn(warned ? w : 0);
   }, []);
 
   useEffect(() => {
     syncView();
     window.addEventListener('resize', syncView);
-    return () => window.removeEventListener('resize', syncView);
+    window.addEventListener('orientationchange', syncView);
+    return () => {
+      window.removeEventListener('resize', syncView);
+      window.removeEventListener('orientationchange', syncView);
+    };
   }, [syncView]);
 
   function toggleView() {
@@ -72,12 +84,6 @@ export function Shell({ children }: { children: React.ReactNode }) {
             </button>
           </div>
         </header>
-        {desktopSiteWarn ? (
-          <div className="notice warn" style={{ marginBottom: 10, justifyContent: 'space-between', alignItems: 'center' }}>
-            <span>已自动切换手机布局（当前视口 {desktopSiteWarn}px，可能开启了浏览器「桌面版网站」，建议在菜单取消勾选以恢复正常字体比例）</span>
-            <button className="act-btn" type="button" onClick={() => setDesktopSiteWarn(0)}>知道了</button>
-          </div>
-        ) : null}
         {children}
       </div>
       <Dock />
