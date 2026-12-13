@@ -33,7 +33,7 @@ const KEEPALIVE_INTERVAL_MS = Math.max(60_000, Number(process.env.ANTIGRAVITY_KE
 function tierPolicyForModel(model) {
   const id = String(model || '').replace(/^models\//, '').trim().toLowerCase();
   if (!id) return null;
-  if (/^gemini-4-hydrogen(?:[-.]|$)/.test(id)) return { kind: 'hydrogen', tiers: HYDROGEN_TIERS };
+  if (/^(?:gemini-4-hydrogen|gemini-3\.8-flash)(?:[-.]|$)/.test(id)) return { kind: 'hydrogen', tiers: HYDROGEN_TIERS };
   if (/^(?:gemini-4-(?:neon|carbon|argon)|claude-)/.test(id)) return { kind: 'premium', tiers: PREMIUM_TIERS };
   return null;
 }

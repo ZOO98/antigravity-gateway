@@ -16,6 +16,8 @@ test('tierPolicyForModel splits premium vs hydrogen cleanly', () => {
   assert.equal(tierPolicyForModel('claude-opus-5-5-high').kind, 'premium');
   assert.equal(tierPolicyForModel('gemini-4-hydrogen-high').kind, 'hydrogen');
   assert.equal(tierPolicyForModel('gemini-4-hydrogen-sonar').kind, 'hydrogen');
+  assert.equal(tierPolicyForModel('gemini-3.8-flash-high').kind, 'hydrogen');
+  assert.equal(tierPolicyForModel('gemini-3.8-flash-tiered').kind, 'hydrogen');
   assert.equal(tierPolicyForModel('gemini-2.5-flash'), null);
 });
 
