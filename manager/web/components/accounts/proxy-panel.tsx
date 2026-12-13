@@ -17,6 +17,7 @@ export function ProxyPanel({
   const [url, setUrl] = useState('');
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
+  const [addOpen, setAddOpen] = useState(false);
 
   async function run(key: string, action: () => Promise<unknown>, message: string) {
     setBusy(key);
@@ -46,16 +47,19 @@ export function ProxyPanel({
   const bindings = snapshot?.bindings || {};
 
   return (
-    <div className="panel">
+    <div className={`panel m-collapse${addOpen ? ' open' : ''}`}>
       <div className="panel-head">
         <div><h2>代理出口</h2><p>账号绑定后，认证、额度和模型请求都走该出口；未绑定走进程默认网络。</p></div>
-        <span className="badge">{proxies.length} 个代理</span>
+        <div className="flex" style={{ gap: 6 }}>
+          <span className="badge">{proxies.length} 个代理</span>
+          {!readOnly ? <button type="button" className="m-only m-collapse-btn" aria-expanded={addOpen} onClick={() => setAddOpen(!addOpen)}>{addOpen ? '收起' : '+ 新增'}</button> : null}
+        </div>
       </div>
-      {!readOnly ? <><div className="form-row" style={{ marginBottom: 12 }}>
+      {!readOnly ? <div className="m-collapse-body"><div className="form-row" style={{ marginBottom: 12 }}>
         <div className="field"><label htmlFor="proxy-name">名称</label><input id="proxy-name" value={name} onChange={(event) => setName(event.target.value)} placeholder="例如：美国-1" /></div>
         <div className="field"><label htmlFor="proxy-url">代理 URL</label><input id="proxy-url" type="password" value={url} onChange={(event) => setUrl(event.target.value)} placeholder="http://127.0.0.1:19101" autoComplete="new-password" /></div>
       </div>
-      <button className="btn" type="button" onClick={add} disabled={Boolean(busy)}>{busy === 'add' ? '保存中…' : '保存代理'}</button></> : null}
+      <button className="btn" type="button" onClick={add} disabled={Boolean(busy)}>{busy === 'add' ? '保存中…' : '保存代理'}</button></div> : null}
       {error ? <div className="login-error">{error}</div> : null}
       <div style={{ marginTop: 14 }}>
         {proxies.map((proxy) => {

@@ -1,5 +1,9 @@
 # Antigravity Gateway · Bailey Edition
 
+**本地改动（未发布）** · [独立管理后台](manager/README.md) 支持五档账号分类与组合筛选、TOS 人工复核提醒和出口分布统计。分类仅供管理，不改变调度与权限。
+
+**Local changes (unreleased)** · The [standalone manager](manager/README.md) supports five account labels, combined filters, manual TOS review reminders and an egress summary. Labels have no effect on routing or entitlements.
+
 [![CI](https://github.com/baileyh8/antigravity-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/baileyh8/antigravity-gateway/actions/workflows/ci.yml)
 
 [仓库主页](https://github.com/baileyh8/antigravity-gateway) · [更新记录 / Changelog](CHANGELOG.md) · [管理后台 / Manager](manager/README.md) · [客户端适配指南 / Client Adaptation](docs/client-adaptation-guide.md) · [1.5.9 协议对照 / Compatibility](docs/agy-1.5.9-compatibility.md) · [贡献指南 / Contributing](CONTRIBUTING.md)

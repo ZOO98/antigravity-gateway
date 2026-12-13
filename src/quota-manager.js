@@ -26,6 +26,28 @@ function creditSnapshot(body) {
   };
 }
 
+function planFamily(plan) {
+  const value = String(plan || '').trim();
+  if (/^(g1-ultra-tier|ultra)$/i.test(value)) return 'ultra';
+  if (/^(g1-pro-tier|pro)$/i.test(value)) return 'pro';
+  if (/^(free-tier|free|starter)$/i.test(value)) return 'free';
+  return '';
+}
+
+// 根据上游真实套餐推导 adminTier：
+// - 上游明确为 Free 时直接同步为 free（捕获试用 Pro 到期或付费降级）
+// - 上游为 Pro 时保留用户已标注的 paidPro / trialPro，其它情况保守归为 trialPro
+// - 上游为 Ultra 时保留用户已标注的 ultra20x / ultra5x，其它情况归为 ultra5x
+// - 上游未返回可识别套餐时保持原值不变
+function inferAdminTier(plan, currentTier = '') {
+  const family = planFamily(plan);
+  const current = String(currentTier || '');
+  if (family === 'free') return 'free';
+  if (family === 'pro') return (current === 'paidPro' || current === 'trialPro') ? current : 'trialPro';
+  if (family === 'ultra') return (current === 'ultra20x' || current === 'ultra5x') ? current : 'ultra5x';
+  return current;
+}
+
 function modelQuotaSnapshot(body) {
   const raw = body?.models;
   const entries = Array.isArray(raw)
@@ -74,6 +96,57 @@ function usageQuotaSnapshot(body) {
     };
   }).filter((group) => group.buckets.length);
   return currentQuotaGroups(normalized);
+}
+
+// 当 retrieveUserQuotaSummary 不可用、但 fetchAvailableModels 刚刚返回了新鲜单模型额度时，
+// 按模型归属与重置周期（>24h 归 weekly，<=24h 归 5h）保守取组内最低余量合成实时分组，
+// 避免健康可用账号永远停留在多天前的过期旧分组快照。
+function synthesizeGroupsFromModels(models, now = Date.now()) {
+  if (!models || typeof models !== 'object') return [];
+  const bucketsByGroup = {
+    gemini: { displayName: 'Gemini Models', '5h': null, weekly: null },
+    '3p': { displayName: 'Claude and GPT models', '5h': null, weekly: null }
+  };
+  const DAY_MS = 24 * 60 * 60_000;
+  for (const [modelId, info] of Object.entries(models)) {
+    const id = String(modelId || '').toLowerCase();
+    if (!id || id.startsWith('tab_')) continue;
+    const remaining = Number(info?.remainingFraction);
+    if (!Number.isFinite(remaining)) continue;
+    const groupId = /^(claude|gpt|o[1-9](?:-|$))/.test(id)
+      ? '3p'
+      : /^(gemini|argon)/.test(id) ? 'gemini' : '';
+    if (!groupId) continue;
+    const resetMs = Date.parse(info?.resetTime || '');
+    const diff = Number.isFinite(resetMs) ? resetMs - now : NaN;
+    const win = Number.isFinite(diff) && diff > DAY_MS ? 'weekly' : '5h';
+    const current = bucketsByGroup[groupId][win];
+    const clamped = Math.max(0, Math.min(1, remaining));
+    if (!current || clamped < current.remainingFraction) {
+      bucketsByGroup[groupId][win] = {
+        id: `${groupId}-${win}`,
+        displayName: win === 'weekly' ? 'Weekly Limit Remaining' : 'Five Hour Limit Remaining',
+        window: win,
+        remainingFraction: clamped,
+        resetTime: String(info?.resetTime || ''),
+        description: '',
+        available: clamped > 0
+      };
+    }
+  }
+  const groups = [];
+  for (const [id, entry] of Object.entries(bucketsByGroup)) {
+    const buckets = [entry.weekly, entry['5h']].filter(Boolean);
+    if (!buckets.length) continue;
+    groups.push({
+      id,
+      displayName: entry.displayName,
+      description: '由实时模型目录额度汇总',
+      buckets,
+      available: buckets.every((b) => b.available)
+    });
+  }
+  return currentQuotaGroups(groups);
 }
 
 function snapshotAvailability(groups, groupsExpiresAt, models, modelsExpiresAt, now, creditAvailable) {
@@ -127,6 +200,7 @@ class QuotaManager {
     this.refreshAttempts = new Map();
     this.refreshQueue = [];
     this.activeRefreshes = 0;
+    this.planRecheckRunning = false;
   }
 
   load() {
@@ -208,6 +282,104 @@ class QuotaManager {
     )));
     if (changed || results.some((result) => result.status === 'fulfilled' && result.value)) this.save();
     return this.snapshots;
+  }
+
+  async recheckPlans({ accountIds } = {}) {
+    if (this.planRecheckRunning) return { total: 0, checked: [], failed: [], skipped: 'already_running' };
+    this.planRecheckRunning = true;
+    const checked = [];
+    const failed = [];
+    let snapshotDirty = false;
+    try {
+      const idFilter = Array.isArray(accountIds) && accountIds.length
+        ? new Set(accountIds.map((id) => String(id || '')).filter(Boolean))
+        : null;
+      const targets = this.activeEntries().filter((entry) => {
+        if (!entry?.account?.id || entry.account.id === 'local-agy-session') return false;
+        return !idFilter || idFilter.has(entry.account.id);
+      });
+      const concurrency = Math.min(3, Math.max(1, this.refreshConcurrency || 2));
+      const queue = [...targets];
+      const worker = async () => {
+        while (queue.length) {
+          const entry = queue.shift();
+          if (!entry) return;
+          const accountId = entry.account.id;
+          const provider = entry.provider;
+          try {
+            const token = await provider.access(AbortSignal.timeout(25_000));
+            const loadBody = await fetchJson(provider, token, LOAD_PATH, { metadata: { ideType: 'ANTIGRAVITY' } });
+            const credits = creditSnapshot(loadBody);
+            const previous = this.snapshots[accountId] || {};
+            const previousPlan = String(previous.plan || entry.account.planName || '');
+            const previousTier = String(entry.account.adminTier || '');
+            const detectedPlan = credits.plan || previousPlan;
+            const nextTier = credits.plan ? inferAdminTier(credits.plan, previousTier) : previousTier;
+
+            // 只在健康启用账号上顺带刷新额度分组；暂停或异常账号只更新套餐，不干扰健康状态。
+            let usageGroups = null;
+            if (this.usableEntry(entry)) {
+              try {
+                const usageBody = await fetchJson(provider, token, USAGE_PATH, provider.projectRequestBody?.() || {});
+                usageGroups = usageQuotaSnapshot(usageBody);
+              } catch { /* 额度顺带刷新失败不影响套餐检测 */ }
+            }
+
+            const now = this.now();
+            const observedAt = new Date(now).toISOString();
+            const expiresAt = new Date(now + this.intervalMs).toISOString();
+            const groups = usageGroups ?? (previous.groups || []);
+            const groupsObservedAt = usageGroups ? observedAt : (previous.groupsObservedAt || previous.observedAt || '');
+            const groupsExpiresAt = usageGroups ? expiresAt : (previous.groupsExpiresAt || previous.expiresAt || '');
+            const models = previous.models || {};
+            const modelsExpiresAt = previous.modelsExpiresAt || previous.expiresAt || '';
+            this.snapshots[accountId] = {
+              ...previous,
+              accountId,
+              email: entry.account.email,
+              observedAt,
+              expiresAt: usageGroups ? expiresAt : (previous.expiresAt || expiresAt),
+              groupsObservedAt,
+              groupsExpiresAt,
+              modelsExpiresAt,
+              plan: detectedPlan,
+              creditType: credits.creditType,
+              creditAmount: credits.creditAmount,
+              minimumCreditAmountForUsage: credits.minimumCreditAmountForUsage,
+              available: snapshotAvailability(groups, groupsExpiresAt, models, modelsExpiresAt, now, credits.available),
+              groups,
+              models
+            };
+            snapshotDirty = true;
+
+            if (credits.plan) {
+              this.accountPool.applyDetectedPlan?.(accountId, { planName: credits.plan, adminTier: nextTier });
+            }
+            checked.push({
+              id: accountId,
+              email: entry.account.email || '',
+              previousPlan,
+              plan: detectedPlan,
+              previousTier,
+              tier: nextTier,
+              planChanged: Boolean(credits.plan && previousPlan !== credits.plan),
+              tierChanged: previousTier !== nextTier
+            });
+          } catch (error) {
+            failed.push({
+              id: accountId,
+              email: entry.account.email || '',
+              error: error?.message || String(error)
+            });
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(concurrency, targets.length || 1) }, () => worker()));
+      if (snapshotDirty) this.save();
+      return { total: targets.length, checked, failed };
+    } finally {
+      this.planRecheckRunning = false;
+    }
   }
 
   refreshAccount(accountId, { force = false, summaryOnly = true, minIntervalMs = TARGETED_REFRESH_MIN_INTERVAL_MS } = {}) {
@@ -294,11 +466,14 @@ class QuotaManager {
         ? creditSnapshot(loadResult.value)
         : { plan: previous.plan || '', creditType: previous.creditType || '', creditAmount: previous.creditAmount ?? null, minimumCreditAmountForUsage: previous.minimumCreditAmountForUsage ?? null };
       const models = modelsCurrent ? modelQuotaSnapshot(modelsResult.value) : previous.models || {};
-      const groups = usageResult.status === 'fulfilled' ? usageQuotaSnapshot(usageResult.value) : previous.groups || [];
       const now = this.now();
+      const usageGroups = usageResult.status === 'fulfilled' ? usageQuotaSnapshot(usageResult.value) : [];
+      const synthesizedGroups = !usageGroups.length && modelsCurrent ? synthesizeGroupsFromModels(models, now) : [];
+      const groupsFresh = usageGroups.length > 0 || synthesizedGroups.length > 0;
+      const groups = usageGroups.length ? usageGroups : (synthesizedGroups.length ? synthesizedGroups : (previous.groups || []));
       const observedAt = new Date(now).toISOString();
       const expiresAt = new Date(now + this.intervalMs).toISOString();
-      const groupsExpiresAt = usageResult.status === 'fulfilled' ? expiresAt : previous.groupsExpiresAt || previous.expiresAt || '';
+      const groupsExpiresAt = groupsFresh ? expiresAt : previous.groupsExpiresAt || previous.expiresAt || '';
       const modelsExpiresAt = modelsCurrent ? expiresAt : previous.modelsExpiresAt || previous.expiresAt || '';
       const available = snapshotAvailability(groups, groupsExpiresAt, models, modelsExpiresAt, now,
         !summaryOnly && loadResult.status === 'fulfilled' ? credits.available : null);
@@ -308,9 +483,9 @@ class QuotaManager {
         email: entry.account.email,
         observedAt,
         expiresAt,
-        // Each source owns its freshness. A successful plan/catalog request
-        // cannot make an old quota summary fresh, or vice versa.
-        groupsObservedAt: usageResult.status === 'fulfilled' ? observedAt : previous.groupsObservedAt || previous.observedAt || '',
+        // Each source owns its freshness. When the summary endpoint fails for an
+        // account, fresh per-model catalog readings synthesize live group bounds.
+        groupsObservedAt: groupsFresh ? observedAt : previous.groupsObservedAt || previous.observedAt || '',
         groupsExpiresAt,
         modelsExpiresAt,
         ...credits,
@@ -393,4 +568,4 @@ class QuotaManager {
   }
 }
 
-module.exports = { QuotaManager, REFRESH_INTERVAL_MS, TARGETED_REFRESH_MIN_INTERVAL_MS, creditSnapshot, modelQuotaSnapshot, usageQuotaSnapshot };
+module.exports = { QuotaManager, REFRESH_INTERVAL_MS, TARGETED_REFRESH_MIN_INTERVAL_MS, creditSnapshot, inferAdminTier, modelQuotaSnapshot, planFamily, synthesizeGroupsFromModels, usageQuotaSnapshot };

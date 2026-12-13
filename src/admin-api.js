@@ -114,6 +114,8 @@ function accountSnapshot(account, { providerType, accountType, quota }) {
     healthCheckedAt: account.healthCheckedAt || '',
     healthCheckStatus: account.healthCheckStatus || '',
     planName: account.planName || '',
+    adminTier: account.adminTier || '',
+    keepaliveOnly: account.keepaliveOnly === true,
     weight: account.weight ?? 1,
     healthReason: account.healthReason || '',
     healthMessage: account.healthMessage || '',
@@ -126,6 +128,17 @@ function accountSnapshot(account, { providerType, accountType, quota }) {
   };
 }
 
+function hasArgonQuota(account) {
+  const groups = Array.isArray(account?.quota?.groups) ? account.quota.groups : [];
+  if (groups.some((group) => String(group?.id || '').toLowerCase().includes('argon')
+    || String(group?.displayName || '').toLowerCase().includes('argon'))) return true;
+  const quotaModels = account?.quota?.models && typeof account.quota.models === 'object' ? Object.keys(account.quota.models) : [];
+  if (quotaModels.some((model) => String(model).toLowerCase().includes('argon'))) return true;
+  if (Array.isArray(account?.models) && account.models.some((model) => String(model).toLowerCase().includes('argon'))) return true;
+  if (Array.isArray(account?.capabilities) && account.capabilities.some((item) => String(item).toLowerCase().includes('argon'))) return true;
+  return false;
+}
+
 function accountList(deps) {
   const cloud = deps.accountPool.status().map((account) => accountSnapshot(account, {
     providerType: 'cloudcode',
@@ -133,8 +146,13 @@ function accountList(deps) {
     quota: deps.quotaManager?.peek?.(account.id) || deps.quotaManager?.get?.(account.id) || null
   }));
   const accounts = [...cloud];
-  deps.accountLabels?.capture(accounts);
-  return accounts;
+  // Argon 账号置顶：只改返回顺序，稳定排序保持其余账号相对次序，不影响调度。
+  const ordered = accounts
+    .map((item, index) => ({ item, index, argon: hasArgonQuota(item) ? 1 : 0 }))
+    .sort((left, right) => (right.argon - left.argon) || (left.index - right.index))
+    .map((entry) => entry.item);
+  deps.accountLabels?.capture(ordered);
+  return ordered;
 }
 
 function accountCounts(items) {
@@ -264,9 +282,11 @@ function queryNumber(value, fallback, min, max) {
 }
 
 function readDiagnostics({ files, days, event, account, page, size, now = Date.now() }) {
+  const allTime = Number(days) === 0;
   const startDate = new Date(now);
   startDate.setHours(0, 0, 0, 0);
-  startDate.setDate(startDate.getDate() + 1 - Math.max(1, Math.min(90, days)));
+  if (allTime) startDate.setTime(0);
+  else startDate.setDate(startDate.getDate() + 1 - Math.max(1, Math.min(90, days)));
   const cutoff = startDate.getTime();
   let bytesTruncated = false;
   const rows = [];
@@ -294,19 +314,31 @@ function readDiagnostics({ files, days, event, account, page, size, now = Date.n
 
 function usageSummary(deps, { days = 7, groupBy = 'model', grain = 'day', now = Date.now() } = {}) {
   days = Math.floor(Number(days));
-  if (!Number.isFinite(days) || days < 1 || days > 31 || !['model', 'account', 'key'].includes(groupBy) || !['day', 'hour'].includes(grain) || (groupBy === 'key' && grain === 'hour')) {
-    throw Object.assign(new Error('用量范围须为 1–31 天，维度须为 model/account/key。'), { status: 400, code: 'invalid_usage_query' });
+  const isAll = days === 0;
+  if (!Number.isFinite(days) || (!isAll && (days < 1 || days > 31)) || !['model', 'account', 'key'].includes(groupBy) || !['day', 'hour'].includes(grain) || ((groupBy === 'key' || isAll) && grain === 'hour')) {
+    throw Object.assign(new Error('用量范围须为全部或 1–31 天，维度须为 model/account/key。'), { status: 400, code: 'invalid_usage_query' });
+  }
+  const summary = deps.usageStore.summary({ live: true, detailed: true });
+  let spanDays = days;
+  if (isAll) {
+    let earliest = now;
+    for (const row of summary.history || []) {
+      const at = Date.parse(row.at);
+      if (Number.isFinite(at) && at < earliest) earliest = at;
+    }
+    const todayStart = new Date(now); todayStart.setHours(0, 0, 0, 0);
+    const firstStart = new Date(earliest); firstStart.setHours(0, 0, 0, 0);
+    spanDays = Math.max(7, Math.min(365, Math.round((todayStart.getTime() - firstStart.getTime()) / 86400000) + 1));
   }
   const start = new Date(now);
   start.setHours(0, 0, 0, 0);
-  start.setDate(start.getDate() - days + 1);
-  const cutoff = start.getTime();
-  const summary = deps.usageStore.summary({ live: true, detailed: true });
-  const totals = sumRange(summary.history, cutoff, now);
+  start.setDate(start.getDate() - spanDays + 1);
+  const cutoff = isAll ? 0 : start.getTime();
+  const totals = isAll ? { ...zeroCounters(), ...(summary.lifetime || {}) } : sumRange(summary.history, cutoff, now);
   const items = new Map();
-  const stride = grain === 'hour' ? Math.max(1, Math.ceil((now - cutoff) / 3600000 / 199)) : 1;
-  const keyFor = at => grain === 'day' ? dayKey(at) : String(Math.floor((at - cutoff) / (stride * 3600000)));
-  const trend = grain === 'day' ? dailyTrend(summary.history || [], days, now) : Array.from({ length: Math.floor((now - cutoff) / (stride * 3600000)) + 1 }, (_, i) => ({ date: new Date(cutoff + i * stride * 3600000).toISOString(), tokens: 0, requests: 0, failures: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0 }));
+  const stride = grain === 'hour' ? Math.max(1, Math.ceil((now - start.getTime()) / 3600000 / 199)) : 1;
+  const keyFor = at => grain === 'day' ? dayKey(at) : String(Math.floor((at - start.getTime()) / (stride * 3600000)));
+  const trend = grain === 'day' ? dailyTrend(summary.history || [], spanDays, now) : Array.from({ length: Math.floor((now - start.getTime()) / (stride * 3600000)) + 1 }, (_, i) => ({ date: new Date(start.getTime() + i * stride * 3600000).toISOString(), tokens: 0, requests: 0, failures: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0 }));
   const trendMap = new Map(trend.map((point, i) => [grain === 'day' ? point.date : String(i), { ...point, groups: {} }]));
   if (grain === 'hour') for (const row of summary.history || []) {
     const at = Date.parse(row.at);
@@ -318,15 +350,19 @@ function usageSummary(deps, { days = 7, groupBy = 'model', grain = 'day', now = 
   }
   const addSeries = (at, id, tokens) => { const point = trendMap.get(keyFor(at)); if (point) point.groups[id] = (point.groups[id] || 0) + (Number(tokens) || 0); };
   if (groupBy === 'key') {
-    const cutoffKey = dayKey(cutoff);
+    const cutoffKey = isAll ? '' : dayKey(cutoff);
     for (const key of deps.keyStore?.list?.() || []) {
       const item = { id: key.id, name: key.name, tokens: 0, requests: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, successRate: null, latencySamples: 0, latencyMs: 0, detailedTokens: 0 };
       for (const [day, values] of Object.entries(key.usage?.byDay || {})) {
-        if (day < cutoffKey || day > dayKey(now)) continue;
+        if ((cutoffKey && day < cutoffKey) || day > dayKey(now)) continue;
         item.tokens += Number(values.tokens) || 0;
         item.requests += Number(values.requests) || 0;
         for (const field of ['inputTokens', 'outputTokens', 'cachedTokens', 'latencySamples', 'latencyMs', 'detailedTokens']) item[field] += Number(values[field]) || 0;
         addSeries(Date.parse(`${day}T00:00:00`), key.id, values.tokens);
+      }
+      if (isAll) {
+        item.tokens = Math.max(item.tokens, Number(key.usage?.tokens) || 0);
+        item.requests = Math.max(item.requests, Number(key.usage?.requests) || 0);
       }
       item.avgLatencyMs = item.latencySamples ? item.latencyMs / item.latencySamples : null;
       if (item.detailedTokens < item.tokens) item.inputTokens = item.outputTokens = item.cachedTokens = null;
@@ -348,6 +384,14 @@ function usageSummary(deps, { days = 7, groupBy = 'model', grain = 'day', now = 
         item.requestSamples += Number(values.requestSamples) || 0; item.latencyMs += Number(values.latencyMs) || 0;
         addSeries(at, id, values.totalTokens);
         items.set(id, item);
+      }
+    }
+    if (isAll) {
+      const lifetimeMap = groupBy === 'account' ? summary.byAccount : summary.byModel;
+      for (const [id, values] of Object.entries(lifetimeMap || {})) {
+        const existing = items.get(id) || { id, name: groupBy === 'account' ? labels.get(id) || '邮箱未登记（历史账号）' : id, requestSamples: 0, latencyMs: 0, ...zeroCounters() };
+        const merged = { ...existing, ...zeroCounters(), ...values, id, name: existing.name, requestSamples: existing.requestSamples, latencyMs: existing.latencyMs };
+        items.set(id, merged);
       }
     }
     for (const [id, value] of items) items.set(id, {
@@ -454,6 +498,14 @@ async function handleAdminRequest({ req, res, route, requestUrl, deps }) {
         return;
       }
       if (req.method === 'DELETE') {
+        // 旧版密钥（legacy sk-agy-*）同样支持删除：内存与 legacy-keys.json 同步移除。
+        const legacyIndex = Array.isArray(deps.keyStore.legacy)
+          ? deps.keyStore.legacy.findIndex((item) => item.id === id)
+          : -1;
+        if (legacyIndex >= 0) {
+          sendJson(res, 200, { ok: true, data: deps.keyStore.removeLegacy(id) });
+          return;
+        }
         sendJson(res, 200, { ok: true, data: deps.keyStore.remove(id) });
         return;
       }
@@ -477,14 +529,14 @@ async function handleAdminRequest({ req, res, route, requestUrl, deps }) {
     }
     if (route === `${PREFIX}/logs/requests/export` && req.method === 'GET') {
       const params = requestUrl?.searchParams;
-      await deps.requestLog.streamCsv(res, { accountLabels: {...deps.accountLabels?.all(), ...Object.fromEntries(accountList(deps).map(row => [row.id, row.email]))}, days: queryNumber(params?.get('days'), 7, 1, 31), key: params?.get('key') || '', model: params?.get('model') || '', status: params?.get('status') || '', ip: params?.get('ip') || '' });
+      await deps.requestLog.streamCsv(res, { accountLabels: {...deps.accountLabels?.all(), ...Object.fromEntries(accountList(deps).map(row => [row.id, row.email]))}, days: queryNumber(params?.get('days'), 7, 0, 365), key: params?.get('key') || '', model: params?.get('model') || '', status: params?.get('status') || '', ip: params?.get('ip') || '' });
       return;
     }
     if (route === `${PREFIX}/logs/requests` && req.method === 'GET') {
       if (!deps.requestLog) throw Object.assign(new Error('请求日志未启用。'), { status: 503, code: 'request_log_disabled' });
       const params = requestUrl?.searchParams;
       const data = await deps.requestLog.queryAsync({
-        days: queryNumber(params?.get('days'), 7, 1, 90),
+        days: queryNumber(params?.get('days'), 7, 0, 365),
         key: String(params?.get('key') || ''),
         model: String(params?.get('model') || ''),
         status: String(params?.get('status') || ''),
@@ -508,7 +560,7 @@ async function handleAdminRequest({ req, res, route, requestUrl, deps }) {
       const params = requestUrl?.searchParams;
       const data = readDiagnostics({
         files: [deps.diagnosticLog?.file, deps.diagnosticLog?.rotatedFile],
-        days: queryNumber(params?.get('days'), 7, 1, 90),
+        days: queryNumber(params?.get('days'), 7, 0, 365),
         event: String(params?.get('event') || ''),
         account: String(params?.get('account') || ''),
         page: queryNumber(params?.get('page'), 1, 1, 100000),
@@ -621,6 +673,30 @@ async function handleAdminRequest({ req, res, route, requestUrl, deps }) {
       sendJson(res, 200, { ok: true, data: deps.proxyManager.upsert(body) });
       return;
     }
+    if (req.method === 'POST' && route === `${PREFIX}/proxies/randomize`) {
+      const body = await readJson(req).catch(() => ({}));
+      const accountIds = deps.accountPool.status().map((a) => a.id);
+      const result = deps.proxyManager.randomizeBindings(accountIds, { proxyIds: body?.proxyIds });
+      sendJson(res, 200, { ok: true, data: result });
+      return;
+    }
+    if (req.method === 'POST' && route === `${PREFIX}/accounts/tos-recheck`) {
+      const result = await deps.accountPool.runTosAutoRecheck({ force: true });
+      sendJson(res, 200, { ok: true, data: result });
+      return;
+    }
+    if (req.method === 'POST' && route === `${PREFIX}/accounts/plan-recheck`) {
+      if (!deps.quotaManager?.recheckPlans) {
+        fail(res, 503, 'plan_recheck_unavailable', '当前网关未启用额度/套餐检测服务。');
+        return;
+      }
+      const body = await readJson(req).catch(() => ({}));
+      const result = await deps.quotaManager.recheckPlans({
+        accountIds: Array.isArray(body?.accountIds) ? body.accountIds : undefined
+      });
+      sendJson(res, 200, { ok: true, data: result });
+      return;
+    }
     const proxyCheckMatch = route.match(/^\/_admin\/v1\/proxies\/([^/]+)\/check$/);
     if (proxyCheckMatch && req.method === 'POST') {
       const proxyId = decodeURIComponent(proxyCheckMatch[1]);
@@ -637,7 +713,7 @@ async function handleAdminRequest({ req, res, route, requestUrl, deps }) {
     if (recheckMatch && req.method === 'POST') {
       const accountId = decodeURIComponent(recheckMatch[1]);
       const pool = poolFor(deps, accountId, queryProvider(requestUrl));
-      const result = await pool.recheckAccount(accountId, { signal: AbortSignal.timeout(15_000) });
+      const result = await pool.recheckAccount(accountId, { signal: AbortSignal.timeout(65_000) });
       sendJson(res, 200, { ok: true, data: result });
       return;
     }
@@ -672,6 +748,8 @@ async function handleAdminRequest({ req, res, route, requestUrl, deps }) {
         const pool = poolFor(deps, accountId, String(body.provider || ''));
         const patch = { enabled: body.enabled, weight: body.weight };
         if (Object.hasOwn(body, 'proxyId')) patch.proxyId = body.proxyId;
+        if (Object.hasOwn(body, 'adminTier')) patch.adminTier = body.adminTier;
+        if (Object.hasOwn(body, 'keepaliveOnly')) patch.keepaliveOnly = body.keepaliveOnly;
         const result = pool.updateAccount(accountId, patch);
         sendJson(res, 200, { ok: true, data: result });
         return;

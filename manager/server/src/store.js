@@ -79,6 +79,18 @@ function updateUser(username, patch) {
   return state.users[index];
 }
 
+function renameUser(currentUsername, newUsername, patch = {}) {
+  const state = loadUsers();
+  const index = state.users.findIndex((user) => user.username === currentUsername);
+  if (index < 0) return { ok: false, code: 'not_found' };
+  const lower = newUsername.toLowerCase();
+  const conflict = state.users.some((user, i) => i !== index && user.username.toLowerCase() === lower);
+  if (conflict) return { ok: false, code: 'username_taken' };
+  state.users[index] = { ...state.users[index], ...patch, username: newUsername };
+  saveUsers(state);
+  return { ok: true, user: state.users[index] };
+}
+
 function bootstrapAdmin() {
   const state = loadUsers({ strict: true });
   if (state.users.length) return { created: false, username: state.users[0].username };
@@ -166,17 +178,19 @@ function pruneAudit() {
 function readAudit({ days = 30, action = '', actor = '', page = 1, size = 20 } = {}) {
   ensureDataDir();
   const now = Date.now();
+  const allTime = Number(days) === 0;
   const cutoffDate = new Date(now);
   cutoffDate.setHours(0, 0, 0, 0);
-  cutoffDate.setDate(cutoffDate.getDate() + 1 - Math.max(1, Math.min(180, Number(days) || 30)));
+  if (allTime) cutoffDate.setTime(0);
+  else cutoffDate.setDate(cutoffDate.getDate() + 1 - Math.max(1, Math.min(365, Number(days) || 30)));
   const cutoff = cutoffDate.getTime();
   let bytesTruncated = false;
-  const cutoffMonth = `${cutoffDate.getFullYear()}${String(cutoffDate.getMonth() + 1).padStart(2, '0')}`;
+  const cutoffMonth = allTime ? '' : `${cutoffDate.getFullYear()}${String(cutoffDate.getMonth() + 1).padStart(2, '0')}`;
   const rows = [];
   let files = [];
   try {
     files = fs.readdirSync(config.dataDir)
-      .filter((name) => /^audit-\d{6}\.jsonl$/.test(name) && name.slice(6, 12) >= cutoffMonth);
+      .filter((name) => /^audit-\d{6}\.jsonl$/.test(name) && (!cutoffMonth || name.slice(6, 12) >= cutoffMonth));
   } catch { files = []; }
   let scanned = 0;
   for (const name of files.sort().reverse()) {
@@ -207,4 +221,4 @@ function flushAudit() {
   return auditQueue;
 }
 
-module.exports = { audit, bootstrapAdmin, flushAudit, getUser, loadUsers, pruneAudit, readAudit, saveUsers, updateUser };
+module.exports = { audit, bootstrapAdmin, flushAudit, getUser, loadUsers, pruneAudit, readAudit, renameUser, saveUsers, updateUser };

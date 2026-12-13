@@ -347,16 +347,18 @@ class RequestLog {
     const limit = Math.max(1, Math.min(bulk ? 20000 : 200, Number(size) || 20));
     const currentPage = Math.max(1, Number(page) || 1);
     const now = this.now();
+    const allTime = Number(days) === 0;
     const startDate = new Date(now);
     startDate.setHours(0, 0, 0, 0);
-    startDate.setDate(startDate.getDate() + 1 - Math.max(1, Math.min(90, Number(days) || 7)));
-    const cutoff = dayKey(startDate);
+    if (allTime) startDate.setTime(0);
+    else startDate.setDate(startDate.getDate() + 1 - Math.max(1, Math.min(365, Number(days) || 7)));
+    const cutoff = allTime ? '' : dayKey(startDate);
     const cutoffTime = startDate.getTime();
     let bytesTruncated = false;
     const rows = [];
     let total = 0;
     let scanned = 0;
-    const files = this.files().filter((name) => name.slice(0, 10) >= cutoff).reverse();
+    const files = this.files().filter((name) => !cutoff || name.slice(0, 10) >= cutoff).reverse();
     for (const name of files) {
       const file = path.join(this.directory, name);
       bytesTruncated ||= fs.statSync(file).size > 32 * 1024 * 1024;

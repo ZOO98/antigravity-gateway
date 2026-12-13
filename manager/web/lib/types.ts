@@ -58,6 +58,8 @@ export type Account = {
   lastError: string;
   modelCooldowns: Array<{ model: string; until: string }>;
   quota: Quota;
+  adminTier?: string;
+  keepaliveOnly?: boolean;
   note?: string;
   noteUpdatedAt?: string;
 };
@@ -145,6 +147,8 @@ export type ApiKey = {
   id: string;
   name: string;
   prefix: string;
+  plaintext?: string;
+  legacy?: boolean;
   enabled: boolean;
   createdAt: string;
   createdBy: string;

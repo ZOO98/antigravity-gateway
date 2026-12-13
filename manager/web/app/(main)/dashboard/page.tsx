@@ -152,7 +152,10 @@ export default function DashboardPage() {
         <div className="panel">
           <div className="panel-head">
             <div><h2>近 14 天调用趋势</h2><p>请求数（柱）与 Token（线）</p></div>
-            <span className="badge">总计 {data ? fmtCompact(data.trend.reduce((sum, point) => sum + point.tokens, 0)) : '—'}</span>
+            <div className="flex" style={{ gap: 6, flexWrap: 'wrap' }}>
+              {data?.usage?.lifetime ? <span className="sem-tag tag-blue">历史累计 {fmtCompact(data.usage.lifetime.totalTokens)}</span> : null}
+              <span className="sem-tag tag-slate">近 14 天 {data ? fmtCompact(data.trend.reduce((sum, point) => sum + point.tokens, 0)) : '—'}</span>
+            </div>
           </div>
           <TrendChart points={data?.trend || []} />
         </div>
@@ -197,7 +200,7 @@ export default function DashboardPage() {
               <div className="kv" key={account.id}><span>{account.email || account.id}</span><b>{account.state === 'cooldown' ? '冷却中' : accountStateLabel(account.state)}</b></div>
             )) : <div className="muted small">{data ? '没有需要处理的账号' : '等待基座恢复'}</div>}
           </div>
-          <div className="panel">
+          <div className="panel d-only">
             <div className="panel-head"><div><h2>密钥与日志</h2><p>密钥访问控制与请求追踪</p></div></div>
             <div className="notice info"><span>可在密钥页创建独立凭据、设置模型与配额限制；请求日志提供状态、耗时与 Token 追踪。</span></div>
           </div>

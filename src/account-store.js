@@ -36,6 +36,8 @@ function credentialFingerprint(account = {}) {
     'clientSecret', 'projectId', 'authMethod'].map(key => account[key] || ''));
 }
 
+const ADMIN_TIERS = new Set(['', 'ultra20x', 'ultra5x', 'paidPro', 'trialPro', 'free']);
+
 function normalizeAccount(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const accessToken = firstString(raw.accessToken, raw.access_token);
@@ -66,6 +68,8 @@ function normalizeAccount(raw) {
     source: firstString(raw.source),
     enabled: raw.enabled !== false,
     weight: Math.max(1, Number(raw.weight) || 1),
+    adminTier: ADMIN_TIERS.has(raw.adminTier) ? raw.adminTier : '',
+    keepaliveOnly: raw.keepaliveOnly === true,
     createdAt: firstString(raw.createdAt) || now,
     updatedAt: firstString(raw.updatedAt) || now,
     lastSuccessAt: firstString(raw.lastSuccessAt),
@@ -181,6 +185,8 @@ class AccountStore {
       if (newGrant) {
         account.enabled = existing.enabled;
         account.weight = existing.weight;
+        account.adminTier = existing.adminTier || '';
+        account.keepaliveOnly = existing.keepaliveOnly === true;
       }
     }
     delete account.bindingRevision;
@@ -268,4 +274,4 @@ class AccountStore {
   }
 }
 
-module.exports = { AccountStore, accountId, normalizeAccount, accountGrantGeneration };
+module.exports = { AccountStore, ADMIN_TIERS, accountId, normalizeAccount, accountGrantGeneration };

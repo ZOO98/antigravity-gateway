@@ -71,15 +71,22 @@ function all() {
   return load().state.notes;
 }
 
-function set(accountId, text, actor) {
+function set(accountId, text, actor, adminTier) {
   if (!validId(accountId)) throw Object.assign(new Error('账号 ID 无效。'), { status: 400, code: 'invalid_account_id' });
-  const value = String(text || '').trim();
-  if (value.length > MAX_LENGTH) throw Object.assign(new Error(`备注不能超过 ${MAX_LENGTH} 个字符。`), { status: 400, code: 'note_too_long' });
   const { raw, state } = load();
-  if (!value) delete state.notes[accountId];
-  else state.notes[accountId] = { text: value, updatedAt: new Date().toISOString(), actor: actor || '' };
+  const previous = Object.hasOwn(state.notes, accountId) ? state.notes[accountId] : {};
+  const value = text === undefined ? previous.text || '' : String(text || '').trim();
+  const tier = adminTier === undefined ? previous.adminTier || '' : adminTier;
+  if (value.length > MAX_LENGTH) throw Object.assign(new Error(`备注不能超过 ${MAX_LENGTH} 个字符。`), { status: 400, code: 'note_too_long' });
+  if (!value && !tier) delete state.notes[accountId];
+  else state.notes[accountId] = {
+    text: value,
+    updatedAt: text === undefined ? previous.updatedAt || '' : new Date().toISOString(),
+    actor: text === undefined ? previous.actor || '' : actor || '',
+    ...(tier ? { adminTier: tier } : {})
+  };
   save(state, raw);
-  return value ? state.notes[accountId] : null;
+  return value || tier ? state.notes[accountId] : null;
 }
 
 function remove(accountId) {

@@ -1,5 +1,8 @@
 'use strict';
 
+// 上游内容过滤（伪成功）识别，供降级链使用。
+const { isFilteredClientText, filteredReplyError } = require('./upstream-content-filter');
+
 const crypto = require('node:crypto');
 const { isConversionError } = require('./conversion-errors');
 const { isUnspecifiedResourceExhaustion, isModelCapacityFailure, hasAccountRateLimitEvidence, upstreamError, publicUpstreamMessage } = require('./agy-upstream-error');
@@ -10,15 +13,37 @@ const { DirectAntigravityProvider, DirectProviderError } = require('./direct-pro
 const { imageModelName, CAPTURED_IMAGE_MODEL, ImageModelError } = require('./image-model-config');
 const { nativeCloudCodeFetch } = require('./agy-native-transport');
 const { errorDetails, maskEmail } = require('./diagnostic-log');
-const { accountGrantGeneration } = require('./account-store');
+const { ADMIN_TIERS, accountGrantGeneration } = require('./account-store');
 const { ManagedAccountAuthProvider } = require('./managed-account-auth');
+const { recheckSignal, probeAccountInference } = require('./account-recheck');
+const { ModelRouteTable, ROUTE_FILE_NAME } = require('./model-routing');
+const { requestContext } = require('./request-log');
 
 const { SESSION_TTL_MS, TRANSIENT_COOLDOWN_MS, durationMs, retryDelay, geminiWeeklyPressure,
   geminiFiveHourResetTime, quotaRank, compareQuotaRanks, weightedPickWithRanks,
   quotaReserveReached, quotaRefreshInterval, boundedQuotaRefreshMs, LOW_QUOTA_REFRESH_MS, affinityTurnLimit } = require('./account-scheduling');
 const { normalizeAffinity, affinityBinding, withinAffinity, reserveAffinity, deleteAffinity, pruneAffinities } = require('./session-affinity');
 const ACCOUNT_HEALTH_STATES = new Set(['verification_required', 'authentication_error', 'access_denied']);
+const PREMIUM_TIERS = new Set(['ultra20x', 'ultra5x', 'paidPro']);
+const HYDROGEN_TIERS = new Set(['trialPro', 'free']);
+const TOS_RECHECK_INTERVAL_MS = Math.max(60_000, Number(process.env.ANTIGRAVITY_TOS_RECHECK_INTERVAL_MS) || 30 * 60_000);
+const TOS_RECHECK_COOLDOWN_MS = Math.max(60_000, Number(process.env.ANTIGRAVITY_TOS_RECHECK_COOLDOWN_MS) || 6 * 60 * 60_000);
+const KEEPALIVE_INTERVAL_MS = Math.max(60_000, Number(process.env.ANTIGRAVITY_KEEPALIVE_INTERVAL_MS) || 25 * 60_000);
 
+function tierPolicyForModel(model) {
+  const id = String(model || '').replace(/^models\//, '').trim().toLowerCase();
+  if (!id) return null;
+  if (/^gemini-4-hydrogen(?:[-.]|$)/.test(id)) return { kind: 'hydrogen', tiers: HYDROGEN_TIERS };
+  if (/^(?:gemini-4-(?:neon|carbon|argon)|claude-)/.test(id)) return { kind: 'premium', tiers: PREMIUM_TIERS };
+  return null;
+}
+
+function isTosHealthEntry(entry) {
+  if (!entry || (entry.account?.enabled === false && entry.account?.keepaliveOnly !== true)) return false;
+  if (entry.healthState === 'access_denied') return true;
+  const text = `${entry.healthReason || ''} ${entry.healthMessage || ''} ${entry.lastError || ''}`;
+  return /tos|terms of service|violation|access_denied/i.test(text);
+}
 function quotaReserveError() {
   return new DirectProviderError('对应模型组已进入额度保留区（5h保留10%，周保留5%），请等待额度恢复后重试。', {
     code: 'quota_reserve_reached', status: 429
@@ -85,6 +110,21 @@ function accountFingerprint(account = {}) {
   ].map((value) => String(value || '')).join('\0')).digest('hex');
 }
 
+// 只有「池子无候选 / 上游配额或限流」这类错误才值得换一个模型再试一次。
+// 参数错误、鉴权失败、来源禁用、取消/超时都不在此列，避免掩盖真实缺陷。
+function fallbackEligible(error) {
+  if (!error) return false;
+  const code = String(error.code || '');
+  if (code === 'model_route_denied' || code === 'request_aborted' || code === 'request_timeout'
+    || code === 'account_changed' || code === 'invalid_request') return false;
+  if (code === 'account_pool_unavailable') return true;
+  // 内容过滤命中 → 允许走 model-routes.json 的 fallbacks 链。
+  if (code === 'upstream_content_filtered') return true;
+  const status = Number(error.status || 0);
+  if (status === 429 || status === 502 || status === 503 || status === 504) return true;
+  return /RESOURCE_EXHAUSTED|exhausted|quota|rate.?limit|no (?:available |usable )?account|model.?busy/i.test(String(error.message || ''));
+}
+
 class AccountPool {
   constructor({ store, fallbackProvider, usageStore, agyPath = '', fetchImpl = nativeCloudCodeFetch, providerFactory, fsImpl = fs, stateFile = '', now = () => Date.now(), proxyManager, diagnosticReporter, directoryGuard = null, capacityWaitBudget = waitBudget } = {}) {
     this.store = store;
@@ -120,14 +160,110 @@ class AccountPool {
     this.entries = new Map();
     this.sessions = new Map();
     this.health = new Map();
+    this.rechecks = new Map();
     this.removedIdentities = new Set();
     this.weights = new Map();
     this.admission = executionSlots;
     this.modelSupporters = new Map();
+    // 显式模型白名单：命中时是路由权威，目录探测结果只作参考。
+    this.modelRoutes = new ModelRouteTable(path.join(path.dirname(this.stateFile), ROUTE_FILE_NAME), { fsImpl: this.fs, now: this.now });
+    this.modelRoutes.load(true);
+    this.reportDiagnostic('model_routes_loaded', null, this.modelRoutes.describe());
+    // 单支撑模型的串行闸门（同账号同时只发一个上游请求，避开上游并发限流）。
+    this.modelLocks = new Map();
     this.modelCatalogsReady = false;
     this.modelCatalogDiscovery = null;
+    this.tosRecheckTimer = null;
+    this.tosRecheckRunning = false;
+    this.lastTosAutoRecheckAt = new Map();
     this.loadState();
     this.reload();
+    this.saveAccountTiersSnapshot();
+    this.keepaliveTimer = null;
+    this.keepaliveRunning = false;
+    if (!this.store?.readOnly && process.env.ANTIGRAVITY_DISABLE_TOS_AUTO_RECHECK !== '1') {
+      this.startTosRecheckTimer();
+      this.startKeepaliveTimer();
+    }
+  }
+
+  startKeepaliveTimer() {
+    if (this.keepaliveTimer) return;
+    this.keepaliveTimer = setInterval(() => {
+      this.runKeepaliveTick().catch(() => {});
+    }, KEEPALIVE_INTERVAL_MS);
+    this.keepaliveTimer.unref?.();
+  }
+
+  async runKeepaliveTick() {
+    if (this.keepaliveRunning) return { checked: [], skipped: 'already_running' };
+    this.keepaliveRunning = true;
+    const checked = [];
+    try {
+      const targets = [...this.entries.values()].filter((entry) => entry.account?.keepaliveOnly === true);
+      for (const entry of targets) {
+        const id = entry.account.id;
+        if (!this.isAccountHealthy(entry)) {
+          // Unhealthy/TOS keepalive accounts are handled by TOS auto-recheck
+          checked.push({ id, email: entry.account.email, ok: false, skipped: entry.healthState });
+          continue;
+        }
+        try {
+          if (typeof entry.provider?.probeAuthentication === 'function') {
+            await entry.provider.probeAuthentication(AbortSignal.timeout(25_000));
+          }
+          this.refreshAccountQuota(entry, { force: true, summaryOnly: false });
+          checked.push({ id, email: entry.account.email, ok: true });
+          this.reportDiagnostic('keepalive_tick_ok', entry.account, {});
+        } catch (err) {
+          checked.push({ id, email: entry.account.email, ok: false, error: err?.message || String(err) });
+          this.reportDiagnostic('keepalive_tick_failed', entry.account, { error: err?.message || String(err) });
+        }
+      }
+      return { checked };
+    } finally {
+      this.keepaliveRunning = false;
+    }
+  }
+
+  startTosRecheckTimer() {
+    if (this.tosRecheckTimer) return;
+    this.tosRecheckTimer = setInterval(() => {
+      this.runTosAutoRecheck().catch(() => {});
+    }, TOS_RECHECK_INTERVAL_MS);
+    this.tosRecheckTimer.unref?.();
+  }
+
+  async runTosAutoRecheck({ force = false } = {}) {
+    if (this.tosRecheckRunning) return { checked: [], skipped: 'already_running' };
+    this.tosRecheckRunning = true;
+    const checked = [];
+    try {
+      const now = this.now();
+      const targets = [...this.entries.values()].filter((entry) => {
+        if (!isTosHealthEntry(entry)) return false;
+        if (force) return true;
+        const lastAttempt = this.lastTosAutoRecheckAt.get(entry.account.id) || 0;
+        const checkedTs = Date.parse(entry.account.healthCheckedAt || '') || 0;
+        const last = Math.max(lastAttempt, checkedTs);
+        return !last || (now - last) >= TOS_RECHECK_COOLDOWN_MS;
+      });
+      for (const entry of targets) {
+        const id = entry.account.id;
+        this.lastTosAutoRecheckAt.set(id, this.now());
+        try {
+          const res = await this.recheckAccount(id);
+          checked.push({ id, email: entry.account.email, recovered: Boolean(res?.recovered), unchanged: Boolean(res?.unchanged) });
+          this.reportDiagnostic('tos_auto_recheck_completed', entry.account, { recovered: Boolean(res?.recovered) });
+        } catch (err) {
+          checked.push({ id, email: entry.account.email, recovered: false, error: err?.message || String(err) });
+          this.reportDiagnostic('tos_auto_recheck_failed', entry.account, { error: err?.message || String(err) });
+        }
+      }
+      return { checked };
+    } finally {
+      this.tosRecheckRunning = false;
+    }
   }
 
   bindDirectoryGuard(guard) {
@@ -170,7 +306,22 @@ class AccountPool {
     for (const key of state.removedIdentities) this.removedIdentities.add(key);
   }
 
+  saveAccountTiersSnapshot() {
+    try {
+      const tiersFile = path.join(path.dirname(this.stateFile), 'account-tiers.json');
+      const tiers = {};
+      const keepalive = [];
+      for (const entry of this.entries.values()) {
+        tiers[entry.account.id] = entry.account.adminTier || '';
+        if (entry.account.keepaliveOnly === true) keepalive.push(entry.account.id);
+      }
+      this.fs.mkdirSync(path.dirname(tiersFile), { recursive: true });
+      this.fs.writeFileSync(tiersFile, JSON.stringify({ tiers, keepalive }, null, 2) + '\n', { mode: 0o600 });
+    } catch {}
+  }
+
   saveState() {
+    this.saveAccountTiersSnapshot();
     if (this.store.readOnly) return;
     clearTimeout(this.affinitySaveTimer);
     this.affinitySaveTimer = null;
@@ -351,6 +502,7 @@ class AccountPool {
   bindSession(routingKey, accountId, model = '') {
     if (!routingKey) return;
     this.reserveSession(routingKey, accountId, model)(true);
+    this.saveAccountTiersSnapshot();
     this.saveState();
   }
 
@@ -456,7 +608,7 @@ class AccountPool {
     const current = this.entries.get(entry.account.id);
     const latest = this.store.list().find(account => account.id === entry.account.id);
     const owned = entry.provider.localAuth?.account || entry.account;
-    if (current !== entry || !latest || latest.enabled === false
+    if (current !== entry || !latest || (latest.enabled === false && latest.keepaliveOnly !== true)
       || accountGrantGeneration(latest) !== entry.grantGeneration
       || accountFingerprint(latest) !== accountFingerprint(owned)) {
       throw new DirectProviderError('账号已删除、停用或凭据已更换，请重新检测当前账号。', {
@@ -476,13 +628,25 @@ class AccountPool {
   }
 
   async recheckAccount(accountId, { signal } = {}) {
+    // v1.7.4 backport (LeeFeee): 同一账号的重复检测合并为一次在途请求。
+    if (this.rechecks.has(String(accountId))) return this.rechecks.get(String(accountId));
     const entry = this.entries.get(String(accountId || ''));
     if (!entry) throw new DirectProviderError('账号不存在或已被删除。', { code: 'account_not_found', status: 404 });
-    if (entry.account.enabled === false) throw new DirectProviderError('账号已停用，无法重新检测。', { code: 'account_disabled', status: 409 });
+    if (entry.account.enabled === false && entry.account.keepaliveOnly !== true) throw new DirectProviderError('账号已停用，无法重新检测。', { code: 'account_disabled', status: 409 });
     if (!ACCOUNT_HEALTH_STATES.has(entry.healthState)) {
       this.reportDiagnostic('account_recheck_skipped', entry.account, { state: entry.healthState, reason: 'account_not_unhealthy' });
       return { account: this.status().find((item) => item.id === entry.account.id), unchanged: true };
     }
+    const pending = Promise.resolve().then(() => this.recheckEntry(entry, recheckSignal(signal))).finally(() => {
+      if (this.rechecks.get(entry.account.id) === pending) this.rechecks.delete(entry.account.id);
+    });
+    this.rechecks.set(entry.account.id, pending);
+    return pending;
+  }
+
+  // 上游 .48 删除了旧版 currentRecheckEntry，统一使用上面带 grantGeneration
+  // 校验的新版；本地 0008「真实推理重检」只保留 recheckEntry 与 recheckAccount 入口。
+  async recheckEntry(entry, signal) {
     const startedAt = this.now();
     this.reportDiagnostic('account_recheck_started', entry.account, {
       state: entry.healthState,
@@ -493,20 +657,26 @@ class AccountPool {
     });
     try {
       await entry.provider.probeAuthentication(signal);
+      // 鉴权 200 ≠ 推理可用：目录正常但推理 403/TOS_VIOLATION 的软封禁只有真实
+      // 推理才能抓出。探针走最便宜的 flash 模型，独立会话、不进池、不落请求日志。
+      const models = await entry.provider.listModels(signal, { force: true });
       this.currentRecheckEntry(entry);
-      entry.lastSuccessAt = new Date(this.now()).toISOString();
-      this.clearAccountIssue(entry, { source: 'manual_recheck' });
-      this.refreshAccountQuota(entry, { force: true, summaryOnly: false });
-      this.reportDiagnostic('account_recheck_succeeded', entry.account, { durationMs: this.now() - startedAt });
+      this.reportDiagnostic('account_recheck_inference_started', entry.account);
+      const { model } = await probeAccountInference(entry.provider, models, signal);
+      const current = this.currentRecheckEntry(entry);
+      current.lastSuccessAt = new Date(this.now()).toISOString();
+      this.clearAccountIssue(current, { source: 'manual_recheck' });
+      this.refreshAccountQuota(current, { force: true, summaryOnly: false });
+      this.reportDiagnostic('account_recheck_succeeded', current.account, { durationMs: this.now() - startedAt, model, inferenceVerified: true });
       return { account: this.status().find((item) => item.id === entry.account.id), recovered: true };
     } catch (error) {
-      this.currentRecheckEntry(entry);
+      const current = this.currentRecheckEntry(entry);
       const category = errorCategory(error);
-      if (category === 'account') this.observeAccountFailure(entry, error, { source: 'manual_recheck' });
+      if (category === 'account') this.observeAccountFailure(current, error, { source: 'manual_recheck' });
       this.reportDiagnostic('account_recheck_failed', entry.account, {
         durationMs: this.now() - startedAt,
         category,
-        retainedState: entry.healthState,
+        retainedState: current.healthState,
         ...errorDetails(error)
       });
       // Network and upstream failures deliberately keep the previous health
@@ -536,7 +706,7 @@ class AccountPool {
     return { id, email: account.email || '', deleted: true };
   }
 
-  updateAccount(accountId, { enabled, weight, proxyId } = {}) {
+  updateAccount(accountId, { enabled, weight, proxyId, adminTier, keepaliveOnly } = {}) {
     const id = String(accountId || '');
     const entry = this.entries.get(id);
     if (!entry) throw new DirectProviderError('账号不存在或已被删除。', { code: 'account_not_found', status: 404 });
@@ -549,12 +719,21 @@ class AccountPool {
       }
       patch.weight = Math.max(1, Math.round(value));
     }
+    if (adminTier !== undefined) {
+      if (typeof adminTier !== 'string' || !ADMIN_TIERS.has(adminTier)) {
+        throw new DirectProviderError('账号类型无效。', { code: 'invalid_admin_tier', status: 400 });
+      }
+      patch.adminTier = adminTier;
+    }
+    if (typeof keepaliveOnly === 'boolean') {
+      patch.keepaliveOnly = keepaliveOnly;
+    }
     if (!Object.keys(patch).length && proxyId === undefined) {
       return { account: this.status().find((item) => item.id === id), unchanged: true };
     }
     const saved = this.store.update(id, patch, { proxyId });
     entry.account = saved;
-    if (saved.enabled === false) {
+    if (saved.enabled === false || saved.keepaliveOnly === true) {
       entry.cooldownUntil = 0;
       entry.modelCooldowns.clear();
     }
@@ -567,9 +746,58 @@ class AccountPool {
     return { account: this.status().find((item) => item.id === id), ...(proxyId !== undefined ? { proxyId } : {}) };
   }
 
+  applyDetectedPlan(accountId, { planName, adminTier } = {}) {
+    const id = String(accountId || '');
+    const entry = this.entries.get(id);
+    if (!entry) return { changed: false };
+    const patch = {};
+    if (typeof planName === 'string' && planName && planName !== (entry.account.planName || '')) {
+      patch.planName = planName;
+    }
+    if (typeof adminTier === 'string' && ADMIN_TIERS.has(adminTier) && adminTier !== (entry.account.adminTier || '')) {
+      patch.adminTier = adminTier;
+    }
+    if (!Object.keys(patch).length) return { changed: false };
+    if (this.store.readOnly) {
+      entry.account = { ...entry.account, ...patch };
+    } else {
+      entry.account = this.store.update(id, patch);
+    }
+    if (Object.hasOwn(patch, 'adminTier')) {
+      this.rebuildModelSupporters();
+    }
+    this.saveState();
+    this.reportDiagnostic('account_plan_detected', entry.account, patch);
+    return { changed: true, ...patch };
+  }
+
   eligible(model, excluded = new Set(), allowedIds) {
     const now = this.now();
     return [...this.entries.values()].filter(entry => (!allowedIds || allowedIds.has(entry.account.id)) && this.isEntryEligible(entry, model, excluded, now));
+  }
+
+  // 路由白名单命中时是权威：只允许名单内账号，且名单内账号
+  // 不再受 supportedModels 约束。目录探测失败会把 supportedModels 置 null，
+  // 而 null 在下面的判断里等价于「全模型支持」，这是氢模型请求被打到无权限
+  // 账号的唯一窗口；有了白名单，探测再怎么失败也不会误路由。
+  routeFor(model) {
+    if (this.modelRoutes.load()) this.rebuildModelSupporters();
+    return this.modelRoutes.match(model);
+  }
+
+  routeSupporters(rule) {
+    const ids = new Set();
+    if (!rule) return ids;
+    for (const entry of this.entries.values()) {
+      if (entry.account.enabled !== false && entry.account.keepaliveOnly !== true && this.modelRoutes.allows(rule, entry.account)) ids.add(entry.account.id);
+    }
+    return ids;
+  }
+
+  // 声明了降级的模型只做 1 次原地重试：既然有可用替身，就没必要把唯一账号的
+  // 分钟级限流窗口硬等 1.5s + 5s + 12s（约 19 秒）才换模型。
+  hasDeclaredFallback(model) {
+    return Boolean(this.modelRoutes?.fallbackFor?.(model));
   }
 
   isEntryEligible(entry, model, excluded = new Set(), now = this.now()) {
@@ -579,14 +807,36 @@ class AccountPool {
       && (entry.modelCooldowns.get(model)?.until || 0) <= now;
   }
 
+  matchesTierPolicy(entry, model) {
+    const policy = tierPolicyForModel(model);
+    if (!policy) return true;
+    const tier = entry.account?.adminTier || '';
+    if (policy.kind === 'hydrogen') {
+      const hasHydrogenPool = [...this.entries.values()].some((cand) =>
+        cand.account?.enabled !== false && cand.account?.keepaliveOnly !== true && this.isAccountHealthy(cand) && HYDROGEN_TIERS.has(cand.account?.adminTier || ''));
+      if (!hasHydrogenPool) return true;
+      if (PREMIUM_TIERS.has(tier)) return false;
+      return HYDROGEN_TIERS.has(tier) || tier === '';
+    }
+    if (policy.kind === 'premium') {
+      if (HYDROGEN_TIERS.has(tier)) return false;
+      return PREMIUM_TIERS.has(tier) || tier === '';
+    }
+    return true;
+  }
+
   isModelCandidate(entry, model, now) {
-    const knownSupporters = this.modelSupporters.get(model);
+    const route = this.routeFor(model);
+    const routedIds = route ? this.routeSupporters(route) : null;
+    const knownSupporters = routedIds?.size ? routedIds : this.modelSupporters.get(model);
     return Boolean(entry
       && entry.account
       && entry.account.enabled !== false
+      && entry.account.keepaliveOnly !== true
       && this.isAccountHealthy(entry)
+      && (route ? routedIds.has(entry.account.id) : this.matchesTierPolicy(entry, model))
       && (!knownSupporters?.size || knownSupporters.has(entry.account.id))
-      && (!(entry.supportedModels instanceof Set) || entry.supportedModels.has(model))
+      && (route ? true : (!(entry.supportedModels instanceof Set) || entry.supportedModels.has(model)))
       && !this.quotaProtected(entry, model, now)
     );
   }
@@ -806,8 +1056,15 @@ class AccountPool {
       release() { finishAffinity(false); lease.release(); } };
   }
 
+  // 上游 .48 把 send/generateImage 收敛为统一执行体 executeWithPool；
+  // 上游 .54 引入 acquireManaged + admitted，保留本地全部调度补丁重锚。
   async executeWithPool(model, options, { invoke, fallbackInvoke, allowPreferred = false, includeFallbackAccountId = false, failureSource = 'model_request', admitted }) {
-    if (!admitted) await this.waitForModelCapacity(model, options.signal);
+    if (!admitted) {
+      // 已声明 fallbacks 的模型遇到容量冷却时直接抛给降级链，不空等 30s。
+      const activeCapacity = this.capacityError(model);
+      if (activeCapacity && this.hasDeclaredFallback(model)) throw activeCapacity;
+      await this.waitForModelCapacity(model, options.signal);
+    }
     if (!admitted && !this.hasManagedAccounts()) {
       if (!this.canUseFallback()) throw this.noAccountError(model, options.rateLimitRetry);
       const localEntry = { account: { id: 'local-agy-session' }, healthState: 'available' };
@@ -848,6 +1105,13 @@ class AccountPool {
 
     if (!admitted) await this.ensureModelCatalogs(options.signal);
 
+    // 来源 IP 拒绝表：只切断指定来源对该模型的访问，
+    // 不影响它继续使用其它模型。用于隔离抢占唯一账号配额的客户端。
+    const deniedRule = this.routeFor(model); // routeFor 会先做热加载
+    if (deniedRule && this.modelRoutes.denies(deniedRule, requestContext()?.ip)) {
+      throw new DirectProviderError(`模型 ${model} 已对当前来源禁用。`, { code: 'model_route_denied', status: 403 });
+    }
+
     const routingKey = options.routingKey || options.sessionId;
     const attempted = new Set();
     let lastError, lastCooldown;
@@ -863,7 +1127,11 @@ class AccountPool {
         allowedIds, allowSticky: attempted.size === 0
       });
       const entry = lease?.entry;
-      if (!entry) break;
+      if (!entry) {
+        const capacity = this.capacityError(model);
+        if (capacity) throw capacity;
+        break;
+      }
       const capacity = this.capacityError(model);
       if (capacity) { lease.release(); throw capacity; }
       attempted.add(entry.account.id);
@@ -891,11 +1159,17 @@ class AccountPool {
           entry.lastError = '';
           lease.finishAffinity(true);
         }
+        // 伪成功拦截识别：上游 200 + 拒绝文案 = 降级信号。
+        if (!result?.toolCalls?.length && isFilteredClientText(result?.text)) {
+          throw filteredReplyError(result?.text);
+        }
         return { ...result, accountId: entry.account.id };
       } catch (error) {
         if (options.signal?.aborted || error?.name === 'AbortError' || error?.code === 'request_aborted' || error?.code === 'request_timeout') {
           throw error;
         }
+        // 内容过滤是模型级，换账号无用，直接上抛给降级链。
+        if (error?.code === 'upstream_content_filtered') throw error;
         if (!this.isCurrentEntry(entry)) throw error;
         lastError = error;
         lastCooldown = undefined;
@@ -934,7 +1208,46 @@ class AccountPool {
     throw lastError;
   }
 
+  // 模型级自动降级（外层包装）：sendOnce 因整池不可用/上游配额
+  // 拒绝而失败时，若 model-routes.json 给该模型声明了 fallbacks，就用替身模型
+  // 再走一次完整调度，并把 fallbackFrom/fallbackModel 带回结果供 HTTP 层标注。
+  // 只有 fallbacks 明确声明、且错误属于「池子/配额/限流」类才降级；
+  // 参数错误（400/422）、来源禁用（403）、取消（abort）一律原样抛出。
   async send(normalized, model, options = {}) {
+    try {
+      return await this.sendOnce(normalized, model, options);
+    } catch (error) {
+      if (options.fallbackApplied || options.signal?.aborted) throw error;
+      if (!fallbackEligible(error)) throw error;
+      // 降级链：model-routes.json 的 fallbacks 可声明数组，
+      // 首个替身整池也不可用时继续下探到下一个，全部失败才把原始错误抛回客户端。
+      const self = String(model || '').trim().toLowerCase();
+      const chain = (this.modelRoutes?.fallbackChain?.(model) || []).filter((item) => String(item || '').trim().toLowerCase() !== self);
+      let lastError = error;
+      for (const target of chain) {
+        if (options.signal?.aborted) throw error;
+        this.reportDiagnostic('model_fallback', null, {
+          from: model,
+          to: target,
+          code: lastError?.code || '',
+          status: lastError?.status || 0,
+          message: String(lastError?.message || '').slice(0, 200)
+        });
+        try {
+          const result = await this.sendOnce(normalized, target, { ...options, fallbackApplied: true, fallbackOf: model });
+          return { ...result, fallbackFrom: model, fallbackModel: target };
+        } catch (nextError) {
+          lastError = nextError;
+          if (!fallbackEligible(nextError)) break;
+        }
+      }
+      throw error;
+    }
+  }
+
+  // 重锚到上游 .48 的 executeWithPool；把请求体 token 估算值
+  // 透传下去，供单支撑模型在飞预算闸门使用。
+  async sendOnce(normalized, model, options = {}) {
     return this.executeWithPool(model, options, {
       invoke: (entry, opts) => entry.provider.send(normalized, model, opts),
       fallbackInvoke: (opts) => this.fallbackProvider.send(normalized, model, opts),
@@ -1002,6 +1315,8 @@ class AccountPool {
       email: entry.account.email,
       enabled: entry.account.enabled !== false,
       weight: entry.account.weight,
+      adminTier: entry.account.adminTier || '',
+      keepaliveOnly: entry.account.keepaliveOnly === true,
       healthState: entry.healthState,
       healthCheckedAt: entry.account.healthCheckedAt || entry.healthSince || entry.lastSuccessAt || '',
       healthCheckStatus: entry.account.healthCheckStatus || '',
@@ -1024,9 +1339,11 @@ class AccountPool {
   }
 
   stop() {
+    if (this.tosRecheckTimer) { clearInterval(this.tosRecheckTimer); this.tosRecheckTimer = null; }
+    if (this.keepaliveTimer) { clearInterval(this.keepaliveTimer); this.keepaliveTimer = null; }
     this.cleanupSessions({ persist: false });
     this.saveState();
   }
 }
 
-module.exports = { AccountPool, SESSION_TTL_MS, accountHealth, geminiWeeklyPressure, durationMs, errorCategory, retryDelay };
+module.exports = { AccountPool, SESSION_TTL_MS, accountHealth, geminiWeeklyPressure, durationMs, errorCategory, retryDelay, tierPolicyForModel, isTosHealthEntry };

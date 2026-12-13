@@ -86,6 +86,40 @@ function registerAuthRoutes(app, ctx) {
     return { ok: true, data: { changed: true } };
   });
 
+  app.post('/admin/api/auth/username', async (req, reply) => {
+    const user = requireAdmin(req, reply);
+    if (!user) return;
+    const started = Date.now();
+    const newUsername = String(req.body?.newUsername || '').trim();
+    const currentPassword = String(req.body?.currentPassword || '');
+    const lockKey = `username:${clientIp(req)}|${user.username}`;
+    if (limiter.retryAfter(lockKey)) return fail(reply, 429, 'username_locked', '尝试次数过多，请稍后重试。');
+    if (!/^[\p{L}\p{N}._@-]{2,32}$/u.test(newUsername)) {
+      return fail(reply, 400, 'invalid_username', '新名称需 2–32 位，仅支持字母、数字、中文及 . _ @ -（不含空格）。');
+    }
+    if (newUsername === user.username) {
+      return fail(reply, 400, 'same_username', '新名称与当前管理员名称相同。');
+    }
+    if (!await verifyPasswordAsync(currentPassword, user.passwordHash)) {
+      limiter.fail(lockKey);
+      auditWrite(req, user, 'auth.username', newUsername, started, 'failed');
+      return fail(reply, 400, 'wrong_password', '当前密码不正确。');
+    }
+    const previousUsername = user.username;
+    const renamed = store.renameUser(previousUsername, newUsername, {
+      sessionEpoch: (Number(user.sessionEpoch) || 1) + 1,
+      usernameChangedAt: new Date().toISOString()
+    });
+    if (!renamed.ok) {
+      if (renamed.code === 'username_taken') return fail(reply, 409, 'username_taken', '该管理员名称已被使用。');
+      return fail(reply, 404, 'user_not_found', '当前管理员不存在。');
+    }
+    limiter.clear(lockKey);
+    setSession(reply, renamed.user);
+    auditWrite(req, renamed.user, 'auth.username', `${previousUsername} -> ${renamed.user.username}`, started);
+    return { ok: true, data: { changed: true, user: publicUser(renamed.user) } };
+  });
+
   app.get('/admin/api/settings', async (req, reply) => {
     const user = requireUser(req, reply);
     if (!user) return fail(reply, 401, 'unauthorized', '请先登录。');
@@ -98,6 +132,7 @@ function registerAuthRoutes(app, ctx) {
         requestLogRetentionDays: 30,
         auditRetentionDays: 180,
         passwordChangedAt: user.passwordChangedAt || null,
+        usernameChangedAt: user.usernameChangedAt || null,
         initialPasswordPending: fs.existsSync(path.join(config.dataDir, 'initial-admin-password'))
       }
     };

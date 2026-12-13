@@ -9,7 +9,7 @@ const test = require('node:test');
 
 const { HOUR_MS, UsageStore } = require('../src/usage-store');
 const { OAuthFlow, callbackInput, defaultTierId } = require('../src/oauth-flow');
-const { QuotaManager, creditSnapshot, modelQuotaSnapshot, usageQuotaSnapshot } = require('../src/quota-manager');
+const { QuotaManager, creditSnapshot, modelQuotaSnapshot, synthesizeGroupsFromModels, usageQuotaSnapshot } = require('../src/quota-manager');
 const { TerminalConsole, chart } = require('../src/terminal-console');
 
 test('usage store separates client requests, upstream calls, tokens and five-minute persistence', (t) => {
@@ -166,6 +166,45 @@ test('quota manager persists official usage groups and keeps catalog quota for r
   assert.equal(manager.get('account-1'), null);
   assert.equal(manager.peek('account-1').stale, true);
   assert.equal(manager.peek('account-1', 'gemini-3.8-flash-high').remainingFraction, 0.5);
+});
+
+test('quota manager synthesizes live groups from fresh model catalog when summary endpoint fails', async (t) => {
+  const now = Date.parse('2026-12-13T15:00:00Z');
+  const synth = synthesizeGroupsFromModels({
+    'gemini-4-hydrogen-high': { remainingFraction: 1, resetTime: '2026-12-20T15:00:00Z', available: true },
+    'gemini-3.5-flash-lite': { remainingFraction: 0.8, resetTime: '2026-12-13T20:00:00Z', available: true },
+    'tab_flash_lite_preview': { remainingFraction: 0.1, resetTime: '', available: true }
+  }, now);
+  assert.equal(synth.length, 1);
+  assert.equal(synth[0].id, 'gemini');
+  assert.deepEqual(synth[0].buckets.map((b) => [b.window, b.remainingFraction]), [['weekly', 1], ['5h', 0.8]]);
+
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'antigravity-quota-fallback-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const provider = {
+    access: async () => 'access-token',
+    baseUrls: () => ['https://example.test'],
+    userAgent: 'test',
+    fetchImpl: async (url) => {
+      if (String(url).includes('loadCodeAssist')) return new Response(JSON.stringify({ currentTier: { id: 'free-tier' } }), { status: 200 });
+      if (String(url).includes('retrieveUserQuotaSummary')) return new Response('unavailable', { status: 503 });
+      return new Response(JSON.stringify({ models: {
+        'gemini-4-hydrogen-high': { quotaInfo: { remainingFraction: 1, resetTime: '2026-12-20T15:00:00Z' } },
+        'gemini-3.5-flash-lite': { quotaInfo: { remainingFraction: 1, resetTime: '2026-12-13T20:00:00Z' } }
+      } }), { status: 200 });
+    }
+  };
+  const accountPool = {
+    hasManagedAccounts: () => true,
+    entries: new Map([['free-1', { account: { id: 'free-1', email: 'free@example.com' }, provider }]])
+  };
+  const manager = new QuotaManager({ configDir: directory, accountPool, now: () => now });
+  await manager.refresh();
+  const snap = manager.peek('free-1');
+  assert.equal(snap.stale, false);
+  assert.equal(snap.groups.length, 1);
+  assert.equal(snap.groups[0].buckets[0].remainingFraction, 1);
+  assert.ok(manager.getSchedulingSnapshot('free-1', now));
 });
 
 test('quota refresh does not probe accounts already marked unhealthy', async (t) => {

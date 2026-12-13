@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 
-const { dailyTrend, handleAdminRequest, maskEmail, overview } = require('../src/admin-api');
+const { dailyTrend, handleAdminRequest, maskEmail, overview, usageSummary } = require('../src/admin-api');
 const { AccountPool } = require('../src/account-pool');
 const { AccountStore } = require('../src/account-store');
 
@@ -232,4 +232,37 @@ test('admin snapshot exposes health independently of a paused scheduling state',
   assert.equal(account.healthReason, 'account_access_denied');
   assert.equal(account.healthCheckedAt, '2030-01-01T00:00:00Z');
   assert.equal(account.planName, 'g1-pro-tier');
+});
+
+test('usageSummary supports days=0 all-time lifetime totals and rejects hour grain', () => {
+  const now = Date.parse('2026-12-13T12:00:00+08:00');
+  const dependencies = {
+    ...deps(),
+    usageStore: {
+      summary: () => ({
+        lifetime: { clientRequests: 75000, upstreamCalls: 76000, successfulUpstreamCalls: 75200, failedUpstreamCalls: 800, inputTokens: 10000000000, outputTokens: 900000000, thinkingTokens: 50000000, cachedTokens: 8200000000, totalTokens: 10950000000 },
+        byModel: {
+          'claude-opus-5-5-high': { upstreamCalls: 30000, successfulUpstreamCalls: 29800, failedUpstreamCalls: 200, inputTokens: 5000000000, outputTokens: 400000000, thinkingTokens: 0, cachedTokens: 4000000000, totalTokens: 5400000000 },
+          'gemini-4-neon-high': { upstreamCalls: 46000, successfulUpstreamCalls: 45400, failedUpstreamCalls: 600, inputTokens: 5000000000, outputTokens: 500000000, thinkingTokens: 50000000, cachedTokens: 4200000000, totalTokens: 5550000000 }
+        },
+        byAccount: {},
+        history: [{ at: '2026-12-01T01:00:00.000Z', clientRequests: 10, totalTokens: 1000, upstreamCalls: 10, successfulUpstreamCalls: 10, failedUpstreamCalls: 0, inputTokens: 900, outputTokens: 100, thinkingTokens: 0, cachedTokens: 500 }],
+        hourlyByModel: { '2026-12-01T01:00:00.000Z': { 'claude-opus-5-5-high': { totalTokens: 600, upstreamCalls: 6, successfulUpstreamCalls: 6, requestSamples: 6, latencyMs: 12000 } } },
+        hourlyByAccount: {}
+      })
+    }
+  };
+  const all = usageSummary(dependencies, { days: 0, groupBy: 'model', grain: 'day', now });
+  assert.equal(all.days, 0);
+  assert.equal(all.totals.totalTokens, 10950000000);
+  assert.equal(all.totals.clientRequests, 75000);
+  assert.equal(all.items.length, 2);
+  assert.equal(all.items[0].id, 'gemini-4-neon-high');
+  assert.equal(all.items[0].tokens, 5550000000);
+  assert.equal(all.items[1].id, 'claude-opus-5-5-high');
+  assert.equal(all.items[1].tokens, 5400000000);
+  assert.equal(all.items[1].avgLatencyMs, 2000);
+  assert.equal(all.trend.length, 13);
+
+  assert.throws(() => usageSummary(dependencies, { days: 0, groupBy: 'model', grain: 'hour', now }), /invalid_usage_query|用量范围/);
 });

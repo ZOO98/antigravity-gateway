@@ -1,5 +1,7 @@
 'use strict';
 
+const ADMIN_TIERS = new Set(['', 'ultra20x', 'ultra5x', 'paidPro', 'trialPro', 'free']);
+
 function providerQuery(provider) {
   const value = String(provider || '').trim();
   return value ? `?provider=${encodeURIComponent(value)}` : '';
@@ -30,6 +32,7 @@ function registerAccountRoutes(app, ctx) {
           ...data,
           items: (data.items || []).map((account) => ({
             ...account,
+            adminTier: ADMIN_TIERS.has(account.adminTier) ? account.adminTier : (ADMIN_TIERS.has(noteMap[account.id]?.adminTier) ? noteMap[account.id].adminTier : ''),
             note: noteMap[account.id]?.text || '',
             noteUpdatedAt: noteMap[account.id]?.updatedAt || ''
           }))
@@ -49,20 +52,25 @@ function registerAccountRoutes(app, ctx) {
     const hasWeight = body.weight !== undefined;
     const hasProxy = body.proxyId !== undefined;
     const hasNote = body.note !== undefined;
-    if (!hasEnabled && !hasWeight && !hasNote && !hasProxy) return fail(reply, 400, 'empty_update', '没有需要更新的字段。');
+    const hasTier = body.adminTier !== undefined;
+    const hasKeepalive = typeof body.keepaliveOnly === 'boolean';
+    if (hasTier && !ADMIN_TIERS.has(body.adminTier)) return fail(reply, 400, 'invalid_admin_tier', '请选择有效的账号类型。');
+    if (!hasEnabled && !hasWeight && !hasNote && !hasProxy && !hasTier && !hasKeepalive) return fail(reply, 400, 'empty_update', '没有需要更新的字段。');
     if (hasNote && (typeof body.note !== 'string' || body.note.trim().length > 500)) {
       return fail(reply, 400, 'invalid_note', '备注必须是 0-500 个字符的文本。');
     }
     const started = Date.now();
     try {
       let result = null;
-      if (hasEnabled || hasWeight || hasProxy) {
+      if (hasEnabled || hasWeight || hasProxy || hasTier || hasKeepalive) {
         // Older gateways return 404 for /settings before changing any fields.
         const path = `/_admin/v1/accounts/${encodeURIComponent(id)}${hasProxy ? '/settings' : ''}`;
         result = await gateway.adminRequest('PATCH', path, {
           enabled: hasEnabled ? body.enabled : undefined,
           weight: hasWeight ? body.weight : undefined,
           proxyId: body.proxyId,
+          adminTier: hasTier ? body.adminTier : undefined,
+          keepaliveOnly: hasKeepalive ? body.keepaliveOnly : undefined,
           provider: body.provider
         });
       }
@@ -90,6 +98,39 @@ function registerAccountRoutes(app, ctx) {
     }
   });
 
+  app.post('/admin/api/accounts/tos-recheck', async (req, reply) => {
+    const user = requireAdmin(req, reply);
+    if (!user) return;
+    const started = Date.now();
+    try {
+      const result = await gateway.adminRequest('POST', '/_admin/v1/accounts/tos-recheck', {}, { timeout: 120000 });
+      auditWrite(req, user, 'account.tos_recheck', 'batch', started, 'ok');
+      return { ok: true, data: result };
+    } catch (error) {
+      auditWrite(req, user, 'account.tos_recheck', 'batch', started, 'failed');
+      return gatewayFail(reply, error);
+    }
+  });
+
+  app.post('/admin/api/accounts/plan-recheck', async (req, reply) => {
+    const user = requireAdmin(req, reply);
+    if (!user) return;
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const accountIds = Array.isArray(body.accountIds) ? body.accountIds.map((id) => String(id || '')).filter(Boolean) : undefined;
+    const started = Date.now();
+    try {
+      const result = await gateway.adminRequest('POST', '/_admin/v1/accounts/plan-recheck', accountIds?.length ? { accountIds } : {}, { timeout: 120000 });
+      auditWrite(req, user, 'account.plan_recheck', accountIds?.length === 1 ? accountIds[0] : 'batch', started, 'ok', JSON.stringify({
+        checked: result?.checked?.length || 0,
+        failed: result?.failed?.length || 0
+      }));
+      return { ok: true, data: result };
+    } catch (error) {
+      auditWrite(req, user, 'account.plan_recheck', accountIds?.length === 1 ? accountIds[0] : 'batch', started, 'failed');
+      return gatewayFail(reply, error);
+    }
+  });
+
   app.post('/admin/api/accounts/:id/recheck', async (req, reply) => {
     const user = requireAdmin(req, reply);
     if (!user) return;
@@ -97,7 +138,9 @@ function registerAccountRoutes(app, ctx) {
     const provider = String(req.body?.provider || req.query?.provider || '');
     const started = Date.now();
     try {
-      const result = await gateway.adminRequest('POST', `/_admin/v1/accounts/${encodeURIComponent(id)}/recheck${providerQuery(provider)}`, undefined, { timeout: 20000 });
+      // 本地自研（重锚）：真实推理重检需要走一次完整上游推理，
+      // 上游默认 20s 仍可能误报超时，这里保持 70s。
+      const result = await gateway.adminRequest('POST', `/_admin/v1/accounts/${encodeURIComponent(id)}/recheck${providerQuery(provider)}`, undefined, { timeout: 70000 });
       auditWrite(req, user, 'account.recheck', id, started, 'ok', JSON.stringify({ provider }));
       return { ok: true, data: result };
     } catch (error) {

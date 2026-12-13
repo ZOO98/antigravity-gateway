@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>正在清理旧缓存 · AGY</title>
+  <style>
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #f1f5f9; color: #0f172a; font: 14px/1.6 system-ui, -apple-system, sans-serif; padding: 20px; }
+    .box { width: min(360px, 100%); background: #fff; border: 1px solid rgba(15,23,42,.09); border-radius: 16px; padding: 22px 20px; box-shadow: 0 6px 24px rgba(15,23,42,.07); text-align: center; }
+    h1 { margin: 0 0 8px; font-size: 16px; }
+    p { margin: 0 0 14px; color: #64748b; font-size: 13px; }
+    a { display: inline-block; padding: 9px 18px; border-radius: 10px; background: #2563eb; color: #fff; text-decoration: none; font-size: 13px; font-weight: 500; }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <h1>正在切换至新版界面…</h1>
+    <p id="msg">正在清理旧版 Service Worker 与本地缓存</p>
+    <a id="go" href="/admin/accounts/">立即进入账号页</a>
+  </div>
+  <script>
+    (async function () {
+      var msg = document.getElementById('msg');
+      var target = '/admin/accounts/?fresh=' + Date.now();
+      document.getElementById('go').href = target;
+      var swCount = 0;
+      var cacheCount = 0;
+      try {
+        if ('serviceWorker' in navigator) {
+          var regs = await navigator.serviceWorker.getRegistrations();
+          swCount = regs.length;
+          await Promise.all(regs.map(function (r) { return r.unregister(); }));
+        }
+      } catch (e) {}
+      try {
+        if ('caches' in window) {
+          var keys = await caches.keys();
+          cacheCount = keys.length;
+          await Promise.all(keys.map(function (k) { return caches.delete(k); }));
+        }
+      } catch (e) {}
+      try { localStorage.setItem('agy-ui-ver', '20261213-theme-v4'); } catch (e) {}
+      msg.textContent = '已清理 ' + swCount + ' 个旧 SW、' + cacheCount + ' 个缓存，正在进入新版…';
+      setTimeout(function () { window.location.replace(target); }, 650);
+    })();
+  </script>
+</body>
+</html>

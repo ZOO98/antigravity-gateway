@@ -51,11 +51,18 @@ async function serveStatic(req, reply, config) {
       const stat = await fs.promises.stat(file);
       if (!stat.isFile()) continue;
       const extension = path.extname(file).toLowerCase();
+      const baseName = path.basename(file).toLowerCase();
       const immutable = candidate.startsWith('/_next/static/');
+      const noStore = extension === '.html' || baseName === 'sw.js' || baseName === 'pwa-register.js' || baseName === 'manifest.webmanifest';
+      const isResetTrigger = candidate.startsWith('/fresh/') || candidate.startsWith('/refresh/');
       reply
         .header('Content-Type', MIME[extension] || 'application/octet-stream')
         .header('Content-Length', stat.size)
-        .header('Cache-Control', immutable ? 'public, max-age=31536000, immutable' : extension === '.html' ? 'no-store' : 'public, max-age=3600');
+        .header('Cache-Control', immutable ? 'public, max-age=31536000, immutable' : noStore ? 'no-store, no-cache, must-revalidate' : 'public, max-age=3600');
+      if (isResetTrigger) {
+        // Browser-engine level HTTP/disk cache wipe (preserves login cookies & localStorage filters).
+        reply.header('Clear-Site-Data', '"cache"');
+      }
       if (req.method === 'HEAD') return reply.send();
       return reply.send(fs.createReadStream(file));
     } catch {

@@ -13,10 +13,27 @@ import type { AuditEntry, DiagnosticEntry, LogPage, RequestLogEntry } from '@/li
 type Tab = 'requests' | 'diagnostics' | 'audit';
 
 function statusBadge(status: number) {
-  if (status >= 200 && status < 300) return <span className="badge green">{status}</span>;
-  if (status >= 400 && status < 500) return <span className="badge amber">{status}</span>;
-  if (status >= 500) return <span className="badge red">{status}</span>;
-  return <span className="badge">{status || '—'}</span>;
+  if (status >= 200 && status < 300) return <span className="sem-tag tag-green">{status}</span>;
+  if (status >= 400 && status < 500) return <span className="sem-tag tag-amber">{status}</span>;
+  if (status >= 500) return <span className="sem-tag tag-red">{status}</span>;
+  return <span className="sem-tag tag-gray">{status || '—'}</span>;
+}
+
+function modelTone(model?: string) {
+  const s = String(model || '').toLowerCase();
+  if (s.includes('claude')) return 'claude';
+  if (s.includes('gemini') || s.includes('argon')) return 'blue';
+  if (s.includes('gpt') || /\bo[1-9]/.test(s)) return 'teal';
+  return 'slate';
+}
+
+function latencyClass(ms?: unknown) {
+  if (ms == null || ms === '') return 'muted';
+  const num = Number(ms);
+  if (!Number.isFinite(num)) return 'muted';
+  if (num > 6000) return 'lat-slow';
+  if (num > 2000) return 'lat-mid';
+  return 'lat-fast';
 }
 
 function timeOf(value: string | number, timeZone?: string) {
@@ -69,6 +86,8 @@ export default function LogsPage() {
   const [detail, setDetail] = useState<RequestLogEntry | null>(null);
   const [following, setFollowing] = useState(false);
   const [clearing, setClearing] = useState(false);
+  const [mDrawer, setMDrawer] = useState<'filter' | 'ops' | null>(null);
+  const toggleMDrawer = (k: 'filter' | 'ops') => setMDrawer((cur) => (cur === k ? null : k));
   const [clearBefore, setClearBefore] = useState(() => new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16));
   const [debouncedFilters, setDebouncedFilters] = useState({ key: '', model: '', ip: '', event: '', account: '', action: '', actor: '' });
   const abortRef = useRef<AbortController | null>(null);
@@ -157,18 +176,23 @@ export default function LogsPage() {
   }
 
   const items = data?.items || [];
+  const activeLogFilters = (days !== '7' ? 1 : 0) + (tab === 'requests'
+    ? [key, model, status, ip].filter(Boolean).length
+    : tab === 'diagnostics'
+      ? [event, account].filter(Boolean).length
+      : [action, actor].filter(Boolean).length);
 
   return (
     <>
       <PageHeader
         title="日志"
         description="请求日志、账号诊断与操作审计 · 不记录提示词与回复"
-        actions={<>
+        actions={<span className="d-only-flex" style={{ gap: 8 }}>
           <button className={following ? 'btn' : 'btn ghost'} type="button" aria-pressed={following} onClick={() => { setFollowing(!following); setPage(1); }}>{following ? '暂停实时' : '实时尾随'}</button>
           <button className="btn ghost" type="button" disabled={!data} onClick={downloadLogs}>{tab === 'requests' ? '导出筛选 CSV' : '导出本页 CSV'}</button>
           {tab === 'requests' ? <button className="btn danger" type="button" onClick={() => setClearing(true)}><ScrollIcon size={14} />清理</button> : null}
           <button className="btn ghost" type="button" onClick={() => void load()}><RefreshIcon size={14} />刷新</button>
-        </>}
+        </span>}
       />
 
       {error ? <div className="notice bad" style={{ marginBottom: 12 }}><AlertIcon size={16} /><span>{error}</span></div> : null}
@@ -179,9 +203,49 @@ export default function LogsPage() {
         <button className={tab === 'audit' ? 'on' : ''} type="button" onClick={() => setTab('audit')}>操作审计</button>
       </div>
 
-      <div className="log-filters">
+      <section className="m-only m-toolbar" data-open={mDrawer || 'none'} aria-label="日志筛选与操作">
+        <div className="m-bar">
+          <button type="button" aria-expanded={mDrawer === 'filter'} className={`${mDrawer === 'filter' ? 'on' : ''}${activeLogFilters ? ' has-val' : ''}`} onClick={() => toggleMDrawer('filter')}>
+            <span>筛选</span>{activeLogFilters ? <em>{activeLogFilters}</em> : <em>{days === '0' ? '全部' : days === '1' ? '今天' : `${days}天`}</em>}
+          </button>
+          <button type="button" aria-expanded={mDrawer === 'ops'} className={`${mDrawer === 'ops' ? 'on' : ''}${following ? ' has-val' : ''}`} onClick={() => toggleMDrawer('ops')}>
+            <span>操作</span>{following ? <em>实时</em> : null}
+          </button>
+        </div>
+        {mDrawer === 'filter' ? <div className="m-drawer m-filter-grid">
+          <select value={days} onChange={(e) => setDays(e.target.value)}>
+            <option value="0">全部</option><option value="1">今天</option><option value="7">近 7 天</option><option value="30">近 30 天</option>
+          </select>
+          {tab === 'requests' ? <>
+            <select value={status} onChange={(e) => setStatus(e.target.value)}>
+              <option value="">全部状态</option><option value="2xx">2xx</option><option value="4xx">4xx</option><option value="5xx">5xx</option><option value="200">200</option><option value="401">401</option><option value="429">429</option>
+            </select>
+            <input value={key} onChange={(e) => setKey(e.target.value)} placeholder="密钥名称或 ID" />
+            <input value={model} onChange={(e) => setModel(e.target.value)} placeholder="模型" />
+            <input value={ip} onChange={(e) => setIp(e.target.value)} placeholder="来源 IP" />
+          </> : null}
+          {tab === 'diagnostics' ? <>
+            <input value={event} onChange={(e) => setEvent(e.target.value)} placeholder="事件类型" />
+            <input value={account} onChange={(e) => setAccount(e.target.value)} placeholder="账号" />
+          </> : null}
+          {tab === 'audit' ? <>
+            <input value={action} onChange={(e) => setAction(e.target.value)} placeholder="动作" />
+            <input value={actor} onChange={(e) => setActor(e.target.value)} placeholder="操作者" />
+          </> : null}
+        </div> : null}
+        {mDrawer === 'ops' ? <div className="m-drawer">
+          <div className="m-hscroll">
+            <button type="button" className={following ? 'on' : ''} onClick={() => { setFollowing(!following); setPage(1); }}>{following ? '暂停实时' : '实时尾随'}</button>
+            <button type="button" disabled={!data} onClick={downloadLogs}>导出 CSV</button>
+            {tab === 'requests' ? <button type="button" className="danger" onClick={() => setClearing(true)}>清理日志</button> : null}
+            <button type="button" onClick={() => void load()}>刷新</button>
+          </div>
+        </div> : null}
+      </section>
+
+      <div className="log-filters d-only-flex">
         <select value={days} onChange={(event) => setDays(event.target.value)}>
-          <option value="1">今天</option><option value="7">近 7 天</option><option value="30">近 30 天</option>
+          <option value="0">全部（保留期内）</option><option value="1">今天</option><option value="7">近 7 天</option><option value="30">近 30 天</option>
         </select>
         {tab === 'requests' ? <>
           <input value={key} onChange={(event) => setKey(event.target.value)} placeholder="密钥名称或 ID" />
@@ -201,7 +265,7 @@ export default function LogsPage() {
         </> : null}
       </div>
 
-      <div className="panel" style={{ padding: '8px 12px 4px' }}>
+      <div className="panel d-only" style={{ padding: '8px 12px 4px' }}>
         {loading && !data ? <div className="skeleton" style={{ height: 220 }} /> : (
           <table className="table">
             {tab === 'requests' ? <>
@@ -209,7 +273,14 @@ export default function LogsPage() {
               <tbody>
                 {(items as RequestLogEntry[]).map((row) => (
                   <tr key={row.id} onClick={() => setDetail(row)} style={{ cursor: 'pointer' }}>
-                    <td className="muted">{timeOf(row.ts, data?.timezone)}</td><td>{row.keyName || row.key || '—'}</td><td>{row.model || '—'}</td><td className="muted">{row.accountLabel || '—'}</td><td>{statusBadge(row.status)}</td><td className="num">{row.latencyMs}ms</td><td className="num"><CompactNumber value={row.total} /></td><td className="muted">{row.ip || '—'}</td>
+                    <td className="muted">{timeOf(row.ts, data?.timezone)}</td>
+                    <td>{row.keyName || row.key ? <span className="sem-tag tag-violet">{row.keyName || row.key}</span> : <span className="muted">—</span>}</td>
+                    <td>{row.model ? <span className={`sem-tag tag-${modelTone(row.model)}`}>{row.model}</span> : <span className="muted">—</span>}</td>
+                    <td><span className="sem-tag tag-slate">{row.accountLabel || '—'}</span></td>
+                    <td>{statusBadge(row.status)}</td>
+                    <td className="num"><span className={latencyClass(row.latencyMs)}>{row.latencyMs}ms</span></td>
+                    <td className="num"><span className={row.total ? 'num-accent' : 'muted'}><CompactNumber value={row.total} /></span></td>
+                    <td><span className="sem-tag tag-code">{row.ip || '—'}</span></td>
                   </tr>
                 ))}
               </tbody>
@@ -219,7 +290,12 @@ export default function LogsPage() {
               <tbody>
                 {(items as DiagnosticEntry[]).map((row, index) => (
                   <tr key={`${row.at}-${index}`}>
-                    <td className="muted">{timeOf(row.at, data?.timezone)}</td><td>{row.event}</td><td className="muted">{String(row.accountLabel || '—')}</td><td>{row.errorCode ? <span className="badge red">{String(row.errorCode)}</span> : <span className="badge green">ok</span>}</td><td className="num">{row.durationMs ? `${row.durationMs}ms` : '—'}</td><td className="muted tiny">{String(row.message || row.reason || row.category || '')}</td>
+                    <td className="muted">{timeOf(row.at, data?.timezone)}</td>
+                    <td><span className="sem-tag tag-code">{row.event}</span></td>
+                    <td><span className="sem-tag tag-slate">{String(row.accountLabel || '—')}</span></td>
+                    <td>{row.errorCode ? <span className="sem-tag tag-red">{String(row.errorCode)}</span> : <span className="sem-tag tag-green">ok</span>}</td>
+                    <td className="num"><span className={latencyClass(row.durationMs)}>{row.durationMs ? `${row.durationMs}ms` : '—'}</span></td>
+                    <td className="muted tiny">{String(row.message || row.reason || row.category || '')}</td>
                   </tr>
                 ))}
               </tbody>
@@ -229,7 +305,13 @@ export default function LogsPage() {
               <tbody>
                 {(items as AuditEntry[]).map((row, index) => (
                   <tr key={`${row.ts}-${index}`}>
-                    <td className="muted">{timeOf(row.ts, data?.timezone)}</td><td>{row.actor}</td><td>{row.action}</td><td className="muted">{row.target || '—'}</td><td>{row.result === 'ok' ? <span className="badge green">ok</span> : row.result === 'pending' ? <span className="badge amber">pending</span> : <span className="badge red">{row.result}</span>}</td><td className="muted">{row.ip}</td><td className="num">{row.durationMs ? `${row.durationMs}ms` : '—'}</td>
+                    <td className="muted">{timeOf(row.ts, data?.timezone)}</td>
+                    <td><span className="sem-tag tag-teal">{row.actor}</span></td>
+                    <td><span className="sem-tag tag-code">{row.action}</span></td>
+                    <td className="muted">{row.target || '—'}</td>
+                    <td>{row.result === 'ok' ? <span className="sem-tag tag-green">ok</span> : row.result === 'pending' ? <span className="sem-tag tag-amber">pending</span> : <span className="sem-tag tag-red">{row.result}</span>}</td>
+                    <td><span className="sem-tag tag-code">{row.ip}</span></td>
+                    <td className="num"><span className={latencyClass(row.durationMs)}>{row.durationMs ? `${row.durationMs}ms` : '—'}</span></td>
                   </tr>
                 ))}
               </tbody>
@@ -237,6 +319,62 @@ export default function LogsPage() {
             {!items.length ? <tbody><tr><td colSpan={8} className="muted" style={{ textAlign: 'center', padding: 30 }}>没有匹配的日志</td></tr></tbody> : null}
           </table>
         )}
+      </div>
+
+      <div className="m-only m-list">
+        {loading && !data ? [0, 1, 2, 3].map((i) => <div key={i} className="skeleton" style={{ height: 60 }} />) : items.length ? <>
+          {tab === 'requests' ? (items as RequestLogEntry[]).map((row) => (
+            <article className="m-card m-card-tight m-clickable" key={row.id} onClick={() => setDetail(row)}>
+              <div className="m-card-head">
+                <div className="m-card-title">
+                  {statusBadge(row.status)}
+                  {row.model ? <span className={`sem-tag tag-${modelTone(row.model)}`}>{row.model}</span> : <strong>—</strong>}
+                </div>
+                <span className="m-card-meta">
+                  <span className={latencyClass(row.latencyMs)}>{row.latencyMs}ms</span> · <span className={row.total ? 'num-accent' : 'muted'}><CompactNumber value={row.total} /></span>
+                </span>
+              </div>
+              <div className="m-card-sub" style={{ gap: '4px 6px' }}>
+                <span>{timeOf(row.ts, data?.timezone)}</span>
+                {row.keyName || row.key ? <span className="sem-tag tag-violet">{row.keyName || row.key}</span> : null}
+                {row.accountLabel ? <span className="sem-tag tag-slate">{row.accountLabel}</span> : null}
+                {row.ip ? <span className="sem-tag tag-code">{row.ip}</span> : null}
+              </div>
+            </article>
+          )) : null}
+          {tab === 'diagnostics' ? (items as DiagnosticEntry[]).map((row, index) => (
+            <article className="m-card m-card-tight" key={`${row.at}-${index}`}>
+              <div className="m-card-head">
+                <div className="m-card-title">
+                  {row.errorCode ? <span className="sem-tag tag-red">{String(row.errorCode)}</span> : <span className="sem-tag tag-green">ok</span>}
+                  <span className="sem-tag tag-code">{row.event}</span>
+                </div>
+                <span className="m-card-meta">{row.durationMs ? <span className={latencyClass(row.durationMs)}>{`${row.durationMs}ms`}</span> : timeOf(row.at, data?.timezone)}</span>
+              </div>
+              <div className="m-card-sub" style={{ gap: '4px 6px' }}>
+                <span>{timeOf(row.at, data?.timezone)}</span>
+                {row.accountLabel ? <span className="sem-tag tag-slate">{String(row.accountLabel)}</span> : null}
+              </div>
+              {(row.message || row.reason || row.category) ? <div className="m-card-note">{String(row.message || row.reason || row.category)}</div> : null}
+            </article>
+          )) : null}
+          {tab === 'audit' ? (items as AuditEntry[]).map((row, index) => (
+            <article className="m-card m-card-tight" key={`${row.ts}-${index}`}>
+              <div className="m-card-head">
+                <div className="m-card-title">
+                  {row.result === 'ok' ? <span className="sem-tag tag-green">ok</span> : row.result === 'pending' ? <span className="sem-tag tag-amber">pending</span> : <span className="sem-tag tag-red">{row.result}</span>}
+                  <span className="sem-tag tag-code">{row.action}</span>
+                </div>
+                <span className="sem-tag tag-teal">{row.actor}</span>
+              </div>
+              <div className="m-card-sub" style={{ gap: '4px 6px' }}>
+                <span>{timeOf(row.ts, data?.timezone)}</span>
+                <span>{row.target || '—'}</span>
+                {row.ip ? <span className="sem-tag tag-code">{row.ip}</span> : null}
+              </div>
+            </article>
+          )) : null}
+        </> : <div className="panel account-empty"><p>没有匹配的日志</p></div>}
       </div>
       <div className="footer">
         <span>{data?.timezone && `统计时区 ${data.timezone} · `}请求日志保留 30 天 · 导出最多扫描最近 20,000 条 · 实时尾随每 5 秒更新</span>

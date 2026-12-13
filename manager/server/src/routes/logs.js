@@ -10,8 +10,9 @@ function registerLogRoutes(app, ctx) {
     const days = Number(req.query?.days ?? 7);
     const groupBy = String(req.query?.groupBy || 'model');
     const grain = String(req.query?.grain || 'day');
-    if (!Number.isInteger(days) || days < 1 || days > 31 || !['model', 'account', 'key'].includes(groupBy) || !['day', 'hour'].includes(grain) || (groupBy === 'key' && grain === 'hour')) {
-      return fail(reply, 400, 'invalid_usage_query', '用量范围须为 1–31 天。');
+    const isAll = days === 0;
+    if (!Number.isInteger(days) || (!isAll && (days < 1 || days > 31)) || !['model', 'account', 'key'].includes(groupBy) || !['day', 'hour'].includes(grain) || ((groupBy === 'key' || isAll) && grain === 'hour')) {
+      return fail(reply, 400, 'invalid_usage_query', '用量范围须为全部或 1–31 天。');
     }
     try { return { ok: true, data: await gateway.getUsage(days, groupBy, grain) }; } catch (error) { return gatewayFail(reply, error); }
   });
@@ -72,7 +73,7 @@ function registerLogRoutes(app, ctx) {
     return {
       ok: true,
       data: store.readAudit({
-        days: Number(req.query?.days) || 30,
+        days: req.query?.days === '0' ? 0 : (Number(req.query?.days) || 30),
         action: String(req.query?.action || ''),
         actor: String(req.query?.actor || ''),
         page: Number(req.query?.page) || 1,

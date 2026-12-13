@@ -4,6 +4,14 @@
 
 本目录随 Gateway `1.7.1-bailey.3` 提供，管理应用版本为 `0.1.0`。后台不会单独运行代理逻辑。
 
+## 账号分类与复核 / Account labels and review
+
+账号页可按状态和类型组合筛选。管理员在「编辑 / 备注」中选择类型。管理接口 `PATCH /admin/api/accounts/:id` 的 `adminTier` 支持 `ultra20x`、`ultra5x`、`paidPro`、`trialPro`、`free`。空字符串清空，省略保留。分类随账号 ID 保存在管理端的 `notes.json` 中，与原始套餐分开。旧版编辑备注时可能丢失额外字段，回退前备份此文件。
+
+账号页打开时每分钟对当前列表计算提醒。TOS 记录满 24 小时，或核验时间缺失、异常时提示人工复核。点击「刷新」获取管理后台的最新状态。地区统计只根据绑定代理的名称识别香港、东京、首尔、俄亥俄，涵盖暂停账号。未绑定归默认出口，名称歧义或绑定失效归其他或未知。统计不代表实测 IP 或可用性。
+
+Admins can patch `adminTier` using the five values above. An empty string clears a label and omission preserves it. Labels are stored by account ID with manager notes, separate from upstream plans. Back up notes before downgrading. The open page checks cached TOS records every minute for manual review after 24 hours or when timestamps are missing or invalid. Refresh to reload. Regional totals use proxy names, including paused accounts. They do not test connectivity or reassign traffic.
+
 ## 架构与功能
 
 ```text

@@ -3,6 +3,7 @@
 import { useState } from 'react';
 import { api, ApiError } from '@/lib/api';
 import type { Account, ProxySnapshot } from '@/lib/types';
+import { ADMIN_TIERS } from '@/lib/account-presentation';
 import { Modal } from '@/components/modal';
 
 export function EditAccountDialog({
@@ -18,7 +19,9 @@ export function EditAccountDialog({
 }) {
   const bindingKey = account.providerType === 'robin' ? `robin:${account.id}` : account.id;
   const [enabled, setEnabled] = useState(account.enabled);
+  const [keepaliveOnly, setKeepaliveOnly] = useState(Boolean(account.keepaliveOnly));
   const [weight, setWeight] = useState(String(account.weight || 1));
+  const [tier, setTier] = useState(account.adminTier || '');
   const [note, setNote] = useState(account.note || '');
   const [proxyId, setProxyId] = useState(proxies?.bindings?.[bindingKey] || '');
   const [savedSettings, setSavedSettings] = useState({ enabled: account.enabled, weight: account.weight || 1, proxyId });
@@ -34,6 +37,8 @@ export function EditAccountDialog({
       const changes = {
         enabled: enabled !== savedSettings.enabled ? enabled : undefined,
         weight: value !== savedSettings.weight ? value : undefined,
+        adminTier: tier !== (account.adminTier || '') ? tier : undefined,
+        keepaliveOnly: keepaliveOnly !== Boolean(account.keepaliveOnly) ? keepaliveOnly : undefined,
         note: note !== (account.note || '') ? note : undefined,
         proxyId: proxies && proxyId !== savedSettings.proxyId ? (proxyId || null) : undefined
       };
@@ -69,6 +74,20 @@ export function EditAccountDialog({
         <div className="switch-row">
           <span>参与调度</span>
           <button className={`switch${enabled ? ' on' : ''}`} type="button" role="switch" aria-label="参与调度" aria-checked={enabled} onClick={() => setEnabled(!enabled)} />
+        </div>
+        <div className="switch-row">
+          <div>
+            <span>仅挂机（保活，不参与轮询）</span>
+            <div className="muted tiny">开启后仅后台保活与定时 TOS 重检，不参与轮询，且不计入 New API 界面统计。</div>
+          </div>
+          <button className={`switch${keepaliveOnly ? ' on' : ''}`} type="button" role="switch" aria-label="仅挂机" aria-checked={keepaliveOnly} onClick={() => setKeepaliveOnly(!keepaliveOnly)} />
+        </div>
+        <div className="field">
+          <label htmlFor="admin-tier">账号类型</label>
+          <select id="admin-tier" value={tier} onChange={(event) => setTier(event.target.value)} disabled={saving}>
+            {ADMIN_TIERS.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
+          </select>
+          <span className="muted tiny">Neon/Carbon/Claude 优先走 Ultra/付费 Pro，Hydrogen 走试用 Pro / Free。</span>
         </div>
         <div className="form-row">
           <div className="field">

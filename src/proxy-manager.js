@@ -115,6 +115,59 @@ class ProxyManager {
     return this.snapshot();
   }
 
+  randomizeBindings(accountIds, { proxyIds } = {}) {
+    if (this.state.pendingBinding) this.recoverBinding(this.accountStore);
+    const availableProxies = Array.isArray(proxyIds) && proxyIds.length
+      ? this.state.proxies.filter((p) => proxyIds.includes(p.id))
+      : this.state.proxies.slice();
+    if (!availableProxies.length) throw invalid('没有可用的出口代理可供分配。', 400);
+    const ids = [...new Set((Array.isArray(accountIds) ? accountIds : []).map((v) => String(v || '').trim()).filter(Boolean))];
+    if (!ids.length) return { snapshot: this.snapshot(), updated: 0, skipped: [], counts: {} };
+
+    const shuffle = (arr) => {
+      const copy = arr.slice();
+      for (let i = copy.length - 1; i > 0; i--) {
+        const j = crypto.randomInt(0, i + 1);
+        [copy[i], copy[j]] = [copy[j], copy[i]];
+      }
+      return copy;
+    };
+
+    const shuffledProxies = shuffle(availableProxies);
+    const shuffledAccounts = shuffle(ids);
+    const bindings = { ...this.state.bindings };
+    const skipped = [];
+    const counts = Object.fromEntries(shuffledProxies.map((p) => [p.id, 0]));
+    const assignable = [];
+
+    for (const accountId of shuffledAccounts) {
+      if (['__proto__', 'constructor', 'prototype'].includes(accountId)) continue;
+      const previous = this.state.bindings[accountId];
+      if (previous && (this.bindingUsers.has(previous) || this.active.get(previous))) {
+        skipped.push(accountId);
+        if (Object.hasOwn(counts, previous)) counts[previous] += 1;
+        continue;
+      }
+      assignable.push(accountId);
+    }
+
+    // Greedy least-loaded round-robin across shuffled proxies so final counts differ by at most 1
+    let updated = 0;
+    for (const accountId of assignable) {
+      let best = shuffledProxies[0];
+      for (const candidate of shuffledProxies) {
+        if (counts[candidate.id] < counts[best.id]) best = candidate;
+      }
+      if (bindings[accountId] !== best.id) updated += 1;
+      bindings[accountId] = best.id;
+      counts[best.id] += 1;
+    }
+
+    if (updated > 0 || assignable.length > 0) this.save({ ...this.state, bindings });
+    const namedCounts = Object.fromEntries(shuffledProxies.map((p) => [p.name || p.id, counts[p.id]]));
+    return { snapshot: this.snapshot(), updated, skipped, counts: namedCounts };
+  }
+
   // The account rename commits the change. proxies.json stores only the
   // intended binding and a revision, so recovery never duplicates a token.
   commitBinding(store, account, name, proxyId, writeAccount) {

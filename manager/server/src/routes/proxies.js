@@ -32,6 +32,21 @@ function registerProxyRoutes(app, ctx) {
     }
   });
 
+  app.post('/admin/api/proxies/randomize', async (req, reply) => {
+    const user = requireAdmin(req, reply);
+    if (!user) return;
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const started = Date.now();
+    try {
+      const result = await gateway.adminRequest('POST', '/_admin/v1/proxies/randomize', { proxyIds: body.proxyIds });
+      auditWrite(req, user, 'proxy.randomize', 'all', started, 'ok', JSON.stringify(result?.counts || {}));
+      return { ok: true, data: result };
+    } catch (error) {
+      auditWrite(req, user, 'proxy.randomize', 'all', started, 'failed');
+      return gatewayFail(reply, error);
+    }
+  });
+
   app.post('/admin/api/proxies/:id/check', async (req, reply) => {
     const user = requireAdmin(req, reply);
     if (!user) return;

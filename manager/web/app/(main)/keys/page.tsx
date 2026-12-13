@@ -85,10 +85,11 @@ export default function KeysPage() {
   const keys = data?.keys || [];
   const summary = useMemo(() => {
     const active = keys.filter((key) => key.enabled && !expired(key)).length;
+    const totalTokens = keys.reduce((sum, key) => sum + (key.usage.tokens || 0), 0);
     const todayTokens = keys.reduce((sum, key) => sum + (todayUsage(key).tokens || 0), 0);
     const todayRequests = keys.reduce((sum, key) => sum + (todayUsage(key).requests || 0), 0);
     const nearLimit = keys.filter((key) => key.enabled && quotaExceeded(key)).length;
-    return { active, todayTokens, todayRequests, nearLimit };
+    return { active, totalTokens, todayTokens, todayRequests, nearLimit };
   }, [keys]);
 
   async function create(event: FormEvent) {
@@ -193,12 +194,12 @@ export default function KeysPage() {
 
       <div className="cards c4">
         <div className="card"><div className="stat-label">活跃密钥<KeyIcon size={14} /></div><div className="stat-value">{summary.active}</div><div className="stat-hint">共 {keys.length} 把</div></div>
-        <div className="card"><div className="stat-label">今日 Token</div><div className="stat-value">{fmtCompact(summary.todayTokens)}</div><div className="stat-hint">按密钥归属</div></div>
+        <div className="card"><div className="stat-label">累计 / 今日 Token</div><div className="stat-value">{fmtCompact(summary.totalTokens)}</div><div className="stat-hint">今日 {fmtCompact(summary.todayTokens)}</div></div>
         <div className="card"><div className="stat-label">今日请求</div><div className="stat-value">{fmtCompact(summary.todayRequests)}</div><div className="stat-hint">客户端请求</div></div>
         <div className="card"><div className="stat-label">限额用完</div><div className="stat-value">{summary.nearLimit}</div><div className="stat-hint">需要调整配额或重置</div></div>
       </div>
 
-      <div className="panel" style={{ marginTop: 12, padding: '8px 12px 4px' }}>
+      <div className="panel d-only" style={{ marginTop: 12, padding: '8px 12px 4px' }}>
         {loading && !data ? <div className="skeleton" style={{ height: 220 }} /> : (
           <table className="table">
             <thead><tr><th>名称</th><th>前缀</th><th>状态</th><th>有效期</th><th>限制</th><th>用量 / 配额</th><th>最近使用</th><th>操作</th></tr></thead>
@@ -206,22 +207,27 @@ export default function KeysPage() {
               {keys.map((key) => {
                 const status = statusOf(key);
                 const today = todayUsage(key);
+                const isLegacy = key.prefix === '(legacy)' || !key.prefix.startsWith('agy_sk_');
                 return (
-                  <tr key={key.id}>
+                  <tr key={key.id} className={key.enabled ? '' : 'row-muted'}>
                     <td><div className="strong">{key.name}</div>{key.note ? <div className="muted tiny">{key.note}</div> : null}</td>
-                    <td className="muted">{key.prefix}</td>
-                    <td><span className={`badge ${status.cls}`}>{status.text}</span></td>
-                    <td className="muted">{key.expiresAt ? new Date(key.expiresAt).toLocaleDateString('zh-CN') : '永久'}</td>
-                    <td><div className="key-limits"><span className="badge">{key.models.length ? `${key.models.length} 个模型` : '全部模型'}</span><span className="badge">{key.ipAllowlist.length ? `${key.ipAllowlist.length} 个 IP` : '不限 IP'}</span>{key.ratePerMin ? <span className="badge">{key.ratePerMin}/分</span> : null}</div></td>
+                    <td><span className={`sem-tag ${isLegacy ? 'tag-amber' : 'tag-code'}`}>{key.prefix}</span></td>
+                    <td><span className={`sem-tag tag-${status.cls || 'gray'}`}>{status.text}</span></td>
+                    <td><span className={`sem-tag ${key.expiresAt ? 'tag-amber' : 'tag-teal'}`}>{key.expiresAt ? new Date(key.expiresAt).toLocaleDateString('zh-CN') : '永久'}</span></td>
+                    <td><div className="key-limits">
+                      <span className={`sem-tag ${key.models.length ? 'tag-blue' : 'tag-sky'}`}>{key.models.length ? `${key.models.length} 个模型` : '全部模型'}</span>
+                      <span className={`sem-tag ${key.ipAllowlist.length ? 'tag-violet' : 'tag-gray'}`}>{key.ipAllowlist.length ? `${key.ipAllowlist.length} 个 IP` : '不限 IP'}</span>
+                      {key.ratePerMin ? <span className="sem-tag tag-amber">{key.ratePerMin}/分</span> : null}
+                    </div></td>
                     <td className="key-usage">
-                      <div>{fmtCompact(key.usage.tokens)} / {key.quota.tokens ? fmtCompact(key.quota.tokens) : '不限'} Token</div>
-                      <div className="muted tiny">{fmtCompact(key.usage.requests)} / {key.quota.requests ? fmtCompact(key.quota.requests) : '不限'} 请求 · 今日 {fmtCompact(today.requests)}</div>
+                      <div><span className={key.usage.tokens > 0 ? 'num-accent' : 'muted'}>{fmtCompact(key.usage.tokens)}</span> <span className="muted">/ {key.quota.tokens ? fmtCompact(key.quota.tokens) : '不限'} Token</span></div>
+                      <div className="muted tiny">{fmtCompact(key.usage.requests)} / {key.quota.requests ? fmtCompact(key.quota.requests) : '不限'} 请求 · {today.requests > 0 ? <b className="today-hit">今日 {fmtCompact(today.requests)}</b> : '今日 0'}</div>
                     </td>
                     <td className="muted">{key.lastUsedAt ? fmtRelative(key.lastUsedAt) : '未使用'}</td>
                     <td>
                       <div className="table-actions">
-                        <button className="btn ghost small" type="button" onClick={() => setEditing(key)}>编辑</button>
-                        <button className="btn ghost small" type="button" onClick={() => void toggle(key)} disabled={Boolean(busy)}>{key.enabled ? '停用' : '启用'}</button>
+                        <button className="act-btn act-blue" type="button" onClick={() => setEditing(key)}>编辑</button>
+                        <button className={`act-btn ${key.enabled ? 'act-amber' : 'act-green'}`} type="button" onClick={() => void toggle(key)} disabled={Boolean(busy)}>{key.enabled ? '停用' : '启用'}</button>
                         <details className="details-menu">
                           <summary>更多</summary>
                           <div className="menu">
@@ -239,6 +245,44 @@ export default function KeysPage() {
             </tbody>
           </table>
         )}
+      </div>
+
+      <div className="m-only m-list" style={{ marginTop: 10 }}>
+        {loading && !data ? [0, 1, 2].map((i) => <div key={i} className="skeleton" style={{ height: 92 }} />) : keys.length ? keys.map((key) => {
+          const status = statusOf(key);
+          const today = todayUsage(key);
+          const isLegacy = key.prefix === '(legacy)' || !key.prefix.startsWith('agy_sk_');
+          return (
+            <article className={`m-card${key.enabled ? '' : ' muted-card'}`} key={key.id}>
+              <div className="m-card-head">
+                <div className="m-card-title">
+                  <strong>{key.name}</strong>
+                  <span className={`sem-tag tag-${status.cls || 'gray'}`}>{status.text}</span>
+                </div>
+                <span className="m-card-meta">{key.lastUsedAt ? fmtRelative(key.lastUsedAt) : '未使用'}</span>
+              </div>
+              <div className="m-card-sub" style={{ gap: '4px 5px' }}>
+                <span className={`sem-tag ${isLegacy ? 'tag-amber' : 'tag-code'}`}>{key.prefix}</span>
+                <span className={`sem-tag ${key.expiresAt ? 'tag-amber' : 'tag-teal'}`}>{key.expiresAt ? new Date(key.expiresAt).toLocaleDateString('zh-CN') : '永久'}</span>
+                <span className={`sem-tag ${key.models.length ? 'tag-blue' : 'tag-sky'}`}>{key.models.length ? `${key.models.length} 模型` : '全模型'}</span>
+                {key.ipAllowlist.length ? <span className="sem-tag tag-violet">{key.ipAllowlist.length} IP</span> : null}
+                {key.ratePerMin ? <span className="sem-tag tag-amber">{key.ratePerMin}/分</span> : null}
+              </div>
+              <div className="m-card-metrics">
+                <span>Token <b className={key.usage.tokens > 0 ? 'num-accent' : ''}>{fmtCompact(key.usage.tokens)}</b> / {key.quota.tokens ? fmtCompact(key.quota.tokens) : '∞'}</span>
+                <span>请求 <b>{fmtCompact(key.usage.requests)}</b>（{today.requests > 0 ? <b className="today-hit">今日 {fmtCompact(today.requests)}</b> : '今日 0'}）</span>
+              </div>
+              {key.note ? <div className="m-card-note">{key.note}</div> : null}
+              <div className="m-card-actions">
+                <button type="button" className="act-blue" onClick={() => setEditing(key)}>编辑</button>
+                <button type="button" className={key.enabled ? 'act-amber' : 'act-green'} onClick={() => void toggle(key)} disabled={Boolean(busy)}>{key.enabled ? '停用' : '启用'}</button>
+                <button type="button" onClick={() => setRolling(key)}>重置密钥</button>
+                <button type="button" onClick={() => void resetUsage(key)}>清用量</button>
+                <button type="button" className="danger" onClick={() => { setDeleting(key); setConfirm(''); }}>删除</button>
+              </div>
+            </article>
+          );
+        }) : <div className="panel account-empty"><p>还没有密钥</p></div>}
       </div>
       <div className="footer"><span>完整密钥只在创建或滚动时显示一次 · 日志与审计只记前缀</span><span>共 {keys.length} 把</span></div>
 

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased · 管理后台
+
+- 独立管理后台新增账号分类、组合筛选、TOS 人工复核提醒和按代理名称统计的地区分布。
+- The standalone manager adds account labels, combined filters, manual TOS review reminders and a regional breakdown based on proxy names.
+
 ## v1.7.1-bailey.58 · Magpie 插件 0.4.3 · 2026-12-05
 
 - Magpie 插件账号卡片新增逐账号备注（最多 500 字），支持在卡片底部直接查看、编辑与清空，并对并发修改返回 409 冲突提示；数据保存在插件独立目录的 `account-notes.json`。

@@ -21,6 +21,8 @@ export default function ModelsPage() {
   const [query, setQuery] = useState('');
   const [busy, setBusy] = useState('');
   const [editing, setEditing] = useState<ModelEntry | null>(null);
+  const [mDrawer, setMDrawer] = useState<'search' | 'ops' | null>(null);
+  const toggleMDrawer = (k: 'search' | 'ops') => setMDrawer((cur) => (cur === k ? null : k));
   const [toast, setToast] = useState<{ text: string; error?: boolean } | null>(null);
 
   const notify = useCallback((text: string, isError = false) => setToast({ text, error: isError }), []);
@@ -107,23 +109,45 @@ export default function ModelsPage() {
       <PageHeader
         title="模型"
         description="从基座发现的模型、来源、上下文与别名；参数只影响新请求"
-        actions={<>
+        actions={<span className="d-only-flex" style={{ gap: 8 }}>
           <button className="btn ghost" type="button" onClick={discover} disabled={Boolean(busy)}><RefreshIcon size={14} />{busy === 'discover' ? '发现中…' : '重新发现'}</button>
           <button className="btn" type="button" onClick={sync} disabled={Boolean(busy)}>{busy === 'sync' ? '同步中…' : '同步目录'}</button>
-        </>}
+        </span>}
       />
 
       {data?.stale ? <div className="notice bad">上游发现失败，正在显示上次目录。</div> : null}
       {error ? <div className="notice bad" style={{ marginBottom: 12 }}><AlertIcon size={16} /><span>{error}</span></div> : null}
 
-      <div className="cards c4">
+      <div className="cards c4 m-kpi-4">
         <div className="card"><div className="stat-label">可用模型<BoxesIcon size={14} /></div><div className="stat-value">{stats.total}</div><div className="stat-hint">来自基座目录</div></div>
         <div className="card"><div className="stat-label">已启用</div><div className="stat-value">{stats.enabled}</div><div className="stat-hint">Cloud Code 在线提供</div></div>
         <div className="card"><div className="stat-label">别名</div><div className="stat-value">{stats.aliases}</div><div className="stat-hint">请求会按别名解析</div></div>
         <div className="card"><div className="stat-label">已停用</div><div className="stat-value">{stats.disabled}</div><div className="stat-hint">停用后从 /v1/models 隐藏</div></div>
       </div>
 
-      <div className="log-filters" style={{ marginTop: 12 }}>
+      <section className="m-only m-toolbar" data-open={mDrawer || 'none'} aria-label="模型工具栏">
+        <div className="m-bar">
+          <button type="button" aria-expanded={mDrawer === 'search'} className={`${mDrawer === 'search' ? 'on' : ''}${query.trim() ? ' has-val' : ''}`} onClick={() => toggleMDrawer('search')}>
+            <SearchIcon size={13} /><span>搜索</span>{query.trim() ? <em>{items.length}</em> : null}
+          </button>
+          <button type="button" aria-expanded={mDrawer === 'ops'} className={mDrawer === 'ops' ? 'on' : ''} onClick={() => toggleMDrawer('ops')}>
+            <RefreshIcon size={13} /><span>操作</span><em>{stats.total} 模型</em>
+          </button>
+        </div>
+        {mDrawer === 'search' ? <div className="m-drawer">
+          <input className="m-input" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索模型 ID、显示名或别名" autoFocus />
+        </div> : null}
+        {mDrawer === 'ops' ? <div className="m-drawer">
+          <div className="m-hscroll">
+            <button type="button" onClick={discover} disabled={Boolean(busy)}>{busy === 'discover' ? '发现中…' : '重新发现'}</button>
+            <button type="button" onClick={sync} disabled={Boolean(busy)}>{busy === 'sync' ? '同步中…' : '同步目录'}</button>
+            <button type="button" onClick={() => void downloadCatalog('codex')}>Codex JSON</button>
+            <button type="button" onClick={() => void downloadCatalog('claude')}>Claude JSON</button>
+          </div>
+        </div> : null}
+      </section>
+
+      <div className="log-filters d-only-flex" style={{ marginTop: 12 }}>
         <div style={{ position: 'relative', flex: 1, minWidth: 220 }}>
           <SearchIcon size={14} style={{ position: 'absolute', left: 11, top: 10, color: 'var(--muted)' }} />
           <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索模型 ID、显示名或别名" style={{ width: '100%', paddingLeft: 32 }} />
@@ -131,7 +155,7 @@ export default function ModelsPage() {
         <button className="btn ghost small" onClick={() => void downloadCatalog('codex')}>Codex JSON</button><button className="btn ghost small" onClick={() => void downloadCatalog('claude')}>Claude JSON</button><span className="muted tiny">读取于 {data?.discoveredAt ? new Date(data.discoveredAt).toLocaleTimeString('zh-CN', { hour12: false }) : '—'}</span>
       </div>
 
-      <div className="panel" style={{ padding: '8px 12px 4px' }}>
+      <div className="panel d-only" style={{ padding: '8px 12px 4px' }}>
         {loading && !data ? <div className="skeleton" style={{ height: 220 }} /> : (
           <table className="table">
             <thead><tr><th>模型</th><th>来源</th><th>上下文</th><th>最大输出</th><th>别名</th><th>状态</th><th>操作</th></tr></thead>
@@ -151,6 +175,29 @@ export default function ModelsPage() {
             </tbody>
           </table>
         )}
+      </div>
+
+      <div className="m-only m-list">
+        {loading && !data ? [0, 1, 2, 3].map((i) => <div key={i} className="skeleton" style={{ height: 68 }} />) : items.length ? items.map((model) => (
+          <article className={`m-card m-card-tight${model.enabled ? '' : ' muted-card'}`} key={model.id}>
+            <div className="m-card-head">
+              <div className="m-card-title">
+                <strong>{model.displayName}</strong>
+                <span className={`m-tag ${model.source === 'robin' ? 'violet' : 'blue'}`}>{model.source === 'robin' ? 'App' : 'CC'}</span>
+                {!model.enabled ? <span className="m-tag">停用</span> : null}
+              </div>
+              <div className="m-inline-btns">
+                <button type="button" disabled={Boolean(busy) || !model.enabled} onClick={() => void testModel(model.id)}>{busy === model.id ? '测…' : '测试'}</button>
+                <button type="button" onClick={() => setEditing(model)}>编辑</button>
+              </div>
+            </div>
+            <div className="m-card-sub">
+              <span className="m-mono">{model.id}</span>
+              <span>上 {fmtContext(model.contextWindow)} / 出 {fmtContext(model.maxOutputTokens)}</span>
+            </div>
+            {model.aliases.length ? <div className="m-card-note">别名：{model.aliases.join(', ')}</div> : null}
+          </article>
+        )) : <div className="panel account-empty"><p>没有匹配的模型</p></div>}
       </div>
       <div className="footer"><span>上下文与输出上限优先使用管理设置，其次使用上游元数据</span><span>共 {items.length} 个模型</span></div>
 
