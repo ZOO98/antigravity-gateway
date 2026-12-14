@@ -822,8 +822,8 @@ html[data-view="mobile"] .dock a:hover { background: transparent; }
   bottom: 2px;
   width: calc((100% - 4px) / 3);
   border-radius: 6px;
-  background: #143b32;
-  box-shadow: 0 1px 3px rgba(20, 59, 50, 0.16);
+  background: #2563eb;
+  box-shadow: 0 1px 3px rgba(37, 99, 235, 0.28);
   transition: transform 0.18s cubic-bezier(0.2, 0.8, 0.2, 1), background-color 0.18s ease;
   pointer-events: none;
 }
@@ -835,12 +835,12 @@ html[data-view="mobile"] .dock a:hover { background: transparent; }
   border-radius: 7px;
 }
 .sched-slider[data-mode="keepalive"] .sched-slider-thumb {
-  background: #1d4ed8;
-  box-shadow: 0 1px 3px rgba(29, 78, 216, 0.18);
+  background: #2563eb;
+  box-shadow: 0 1px 3px rgba(37, 99, 235, 0.28);
 }
 .sched-slider[data-mode="paused"] .sched-slider-thumb {
-  background: #52525b;
-  box-shadow: 0 1px 3px rgba(82, 82, 91, 0.16);
+  background: #2563eb;
+  box-shadow: 0 1px 3px rgba(37, 99, 235, 0.28);
 }
 .sched-slider-btn {
   position: relative;
@@ -854,7 +854,7 @@ html[data-view="mobile"] .dock a:hover { background: transparent; }
   border: 0;
   border-radius: 6px;
   background: transparent;
-  color: #70847b;
+  color: #475569;
   font-size: 11px;
   font-weight: 700;
   line-height: 1;
