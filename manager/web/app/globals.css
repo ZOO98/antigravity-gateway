@@ -683,7 +683,7 @@ html[data-view="mobile"] .dock a:hover { background: transparent; }
   padding: 0 6px;
   border-radius: 3px;
   font-size: 11px;
-  font-weight: 500;
+  font-weight: 550;
   line-height: 1;
   letter-spacing: 0.01em;
   white-space: nowrap;
@@ -691,14 +691,14 @@ html[data-view="mobile"] .dock a:hover { background: transparent; }
   border: 1px solid transparent;
 }
 .tier-tag .tier-warn {
-  width: 5px; height: 5px; border-radius: 1.5px; background: #d97706; margin-left: 4px; flex-shrink: 0;
+  width: 5px; height: 5px; border-radius: 1.5px; background: #e58908; margin-left: 4px; flex-shrink: 0;
 }
-.tier-ultra20x { background: #f4f1fa; color: #71648d; border-color: #e2dcf0; }
-.tier-ultra5x { background: #f7f5fb; color: #82779c; border-color: #eae5f5; }
-.tier-paidPro { background: #f2f7f4; color: #587c6e; border-color: #d6e4dd; }
-.tier-trialPro { background: #faf7f1; color: #8f7956; border: 1px dashed #e2d5bd; }
-.tier-free { background: #f6f6f7; color: #7d7d86; border-color: #e5e5e8; }
-.tier-none { background: transparent; color: #a1a1aa; border: 1px dashed #e4e4e7; }
+.tier-ultra20x { background: #ebe3f7; color: #583596; border-color: #c7b6e8; }
+.tier-ultra5x { background: #f6f3fd; color: #7553b8; border-color: #d6c8f5; }
+.tier-paidPro { background: #effaf5; color: #2e7a62; border-color: #a3dec8; }
+.tier-trialPro { background: #fdf9ee; color: #a1662f; border: 1px dashed #eab964; }
+.tier-free { background: #f5f5f6; color: #676770; border-color: #dcdce0; }
+.tier-none { background: transparent; color: #94949e; border: 1px dashed #dcdce0; }
 
 .argon-mark {
   display: inline-grid;
