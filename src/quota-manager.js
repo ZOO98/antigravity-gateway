@@ -5,7 +5,7 @@ const { currentQuotaGroups } = require('./quota-groups');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const { QUOTA_TTL_MS: REFRESH_INTERVAL_MS,
+const { QUOTA_TTL_MS: REFRESH_INTERVAL_MS, QUOTA_STALE_MS,
   QUOTA_RETRY_MS: TARGETED_REFRESH_MIN_INTERVAL_MS, boundedQuotaRefreshMs } = require('./account-scheduling');
 const LOAD_PATH = '/v1internal:loadCodeAssist';
 const MODELS_PATH = '/v1internal:fetchAvailableModels';
@@ -184,10 +184,11 @@ async function fetchJson(provider, token, path, body) {
 }
 
 class QuotaManager {
-  constructor({ configDir, accountPool, fsImpl = fs, intervalMs = REFRESH_INTERVAL_MS, now = () => Date.now(), refreshConcurrency = 2 } = {}) {
+  constructor({ configDir, accountPool, fsImpl = fs, intervalMs = REFRESH_INTERVAL_MS, staleTtlMs = QUOTA_STALE_MS, now = () => Date.now(), refreshConcurrency = 2 } = {}) {
     this.accountPool = accountPool;
     this.fs = fsImpl;
     this.intervalMs = intervalMs;
+    this.staleTtlMs = Math.max(this.intervalMs, Number(staleTtlMs) || QUOTA_STALE_MS);
     this.now = now;
     this.refreshConcurrency = Math.max(1, Number(refreshConcurrency) || 2);
     this.directory = path.join(configDir, 'state');
@@ -263,7 +264,8 @@ class QuotaManager {
   }
 
   usableEntry(entry) {
-    return entry && entry.account.enabled !== false && (this.accountPool.isAccountHealthy?.(entry) ?? true);
+    return entry && (entry.account.enabled !== false || entry.account.keepaliveOnly === true)
+      && (this.accountPool.isAccountHealthy?.(entry) ?? true);
   }
 
   currentEntry(accountId) {
@@ -327,7 +329,7 @@ class QuotaManager {
 
             const now = this.now();
             const observedAt = new Date(now).toISOString();
-            const expiresAt = new Date(now + this.intervalMs).toISOString();
+            const expiresAt = new Date(now + this.staleTtlMs).toISOString();
             const groups = usageGroups ?? (previous.groups || []);
             const groupsObservedAt = usageGroups ? observedAt : (previous.groupsObservedAt || previous.observedAt || '');
             const groupsExpiresAt = usageGroups ? expiresAt : (previous.groupsExpiresAt || previous.expiresAt || '');
@@ -472,7 +474,7 @@ class QuotaManager {
       const groupsFresh = usageGroups.length > 0 || synthesizedGroups.length > 0;
       const groups = usageGroups.length ? usageGroups : (synthesizedGroups.length ? synthesizedGroups : (previous.groups || []));
       const observedAt = new Date(now).toISOString();
-      const expiresAt = new Date(now + this.intervalMs).toISOString();
+      const expiresAt = new Date(now + this.staleTtlMs).toISOString();
       const groupsExpiresAt = groupsFresh ? expiresAt : previous.groupsExpiresAt || previous.expiresAt || '';
       const modelsExpiresAt = modelsCurrent ? expiresAt : previous.modelsExpiresAt || previous.expiresAt || '';
       const available = snapshotAvailability(groups, groupsExpiresAt, models, modelsExpiresAt, now,

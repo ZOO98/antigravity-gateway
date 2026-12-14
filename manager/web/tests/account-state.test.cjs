@@ -16,20 +16,23 @@ const {
   matchesAccountStateFilter,
   accountStateLabel,
   applyAccountEnabledPatch,
+  applyAccountSchedulePatch,
   calculateCacheHitRate
 } = exportsObject;
 
 test('error account state helpers recognize all unhealthy gateway states', () => {
-  for (const unhealthy of ['verification_required', 'authentication_error', 'access_denied', 'error', 'unknown']) {
+  for (const unhealthy of ['verification_required', 'authentication_error', 'access_denied', 'error']) {
     assert.equal(isErrorAccountState(unhealthy), true, unhealthy);
     assert.equal(matchesAccountStateFilter(unhealthy, 'error'), true, unhealthy);
     assert.equal(matchesAccountStateFilter(unhealthy, 'all'), true, unhealthy);
     assert.equal(matchesAccountStateFilter(unhealthy, 'available'), false, unhealthy);
   }
-  for (const healthyOrManaged of ['available', 'cooldown', 'disabled']) {
+  for (const healthyOrManaged of ['available', 'cooldown', 'disabled', 'unknown', '']) {
     assert.equal(isErrorAccountState(healthyOrManaged), false, healthyOrManaged);
     assert.equal(matchesAccountStateFilter(healthyOrManaged, 'error'), false, healthyOrManaged);
-    assert.equal(matchesAccountStateFilter(healthyOrManaged, healthyOrManaged), true, healthyOrManaged);
+    if (healthyOrManaged) {
+      assert.equal(matchesAccountStateFilter(healthyOrManaged, healthyOrManaged), true, healthyOrManaged);
+    }
   }
   assert.equal(accountStateLabel('disabled'), '已暂停');
   assert.equal(accountStateLabel('verification_required'), '需核验');
@@ -49,6 +52,11 @@ test('applyAccountEnabledPatch toggles enabled state without mutating unrelated 
   const resumed = applyAccountEnabledPatch(paused, 'a2', true);
   assert.deepEqual(resumed[1], { id: 'a2', enabled: true, state: 'available' });
   assert.deepEqual(resumed[0], paused[0]);
+
+  const keepalive = applyAccountSchedulePatch(resumed, 'a2', true, true);
+  assert.deepEqual(keepalive[1], { id: 'a2', enabled: true, keepaliveOnly: true, state: 'available' });
+  const stopped = applyAccountSchedulePatch(keepalive, 'a2', false, false);
+  assert.deepEqual(stopped[1], { id: 'a2', enabled: false, keepaliveOnly: false, state: 'disabled' });
 });
 
 test('calculateCacheHitRate uses Gemini inclusive inputTokens denominator', () => {

@@ -3,8 +3,9 @@
 import { useState } from 'react';
 import { api, ApiError } from '@/lib/api';
 import type { Account, ProxySnapshot } from '@/lib/types';
-import { ADMIN_TIERS } from '@/lib/account-presentation';
+import { ADMIN_TIERS, scheduleState, type ScheduleKey } from '@/lib/account-presentation';
 import { Modal } from '@/components/modal';
+import { ScheduleSegmentedSlider } from './schedule-segmented-slider';
 
 export function EditAccountDialog({
   account,
@@ -18,27 +19,34 @@ export function EditAccountDialog({
   onSaved: (message: string) => void;
 }) {
   const bindingKey = account.providerType === 'robin' ? `robin:${account.id}` : account.id;
-  const [enabled, setEnabled] = useState(account.enabled);
-  const [keepaliveOnly, setKeepaliveOnly] = useState(Boolean(account.keepaliveOnly));
+  const initialSchedule = scheduleState(account);
+  const [scheduleMode, setScheduleMode] = useState<ScheduleKey>(initialSchedule);
   const [weight, setWeight] = useState(String(account.weight || 1));
   const [tier, setTier] = useState(account.adminTier || '');
   const [note, setNote] = useState(account.note || '');
   const [proxyId, setProxyId] = useState(proxies?.bindings?.[bindingKey] || '');
-  const [savedSettings, setSavedSettings] = useState({ enabled: account.enabled, weight: account.weight || 1, proxyId });
+  const [savedSettings, setSavedSettings] = useState({
+    enabled: account.enabled,
+    keepaliveOnly: Boolean(account.keepaliveOnly),
+    weight: account.weight || 1,
+    proxyId
+  });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
   async function save() {
     setSaving(true);
     setError('');
+    const nextEnabled = scheduleMode !== 'paused';
+    const nextKeepalive = scheduleMode === 'keepalive';
     try {
       const value = Number(weight);
       if (!Number.isInteger(value) || value < 1 || value > 100) throw new Error('权重必须是 1-100 的整数。');
       const changes = {
-        enabled: enabled !== savedSettings.enabled ? enabled : undefined,
+        enabled: nextEnabled !== savedSettings.enabled ? nextEnabled : undefined,
         weight: value !== savedSettings.weight ? value : undefined,
         adminTier: tier !== (account.adminTier || '') ? tier : undefined,
-        keepaliveOnly: keepaliveOnly !== Boolean(account.keepaliveOnly) ? keepaliveOnly : undefined,
+        keepaliveOnly: nextKeepalive !== savedSettings.keepaliveOnly ? nextKeepalive : undefined,
         note: note !== (account.note || '') ? note : undefined,
         proxyId: proxies && proxyId !== savedSettings.proxyId ? (proxyId || null) : undefined
       };
@@ -52,7 +60,7 @@ export function EditAccountDialog({
       onClose();
     } catch (err) {
       if (err instanceof ApiError && err.code === 'account_note_save_failed') {
-        setSavedSettings({ enabled, weight: Number(weight), proxyId });
+        setSavedSettings({ enabled: nextEnabled, keepaliveOnly: nextKeepalive, weight: Number(weight), proxyId });
       }
       setError(err instanceof ApiError || err instanceof Error ? err.message : '保存失败');
     } finally {
@@ -71,16 +79,10 @@ export function EditAccountDialog({
       </>}
     >
       <div className="form-grid">
-        <div className="switch-row">
-          <span>参与调度</span>
-          <button className={`switch${enabled ? ' on' : ''}`} type="button" role="switch" aria-label="参与调度" aria-checked={enabled} onClick={() => setEnabled(!enabled)} />
-        </div>
-        <div className="switch-row">
-          <div>
-            <span>仅挂机（保活，不参与轮询）</span>
-            <div className="muted tiny">开启后仅后台保活与定时 TOS 重检，不参与轮询，且不计入 New API 界面统计。</div>
-          </div>
-          <button className={`switch${keepaliveOnly ? ' on' : ''}`} type="button" role="switch" aria-label="仅挂机" aria-checked={keepaliveOnly} onClick={() => setKeepaliveOnly(!keepaliveOnly)} />
+        <div className="field">
+          <label>调度模式</label>
+          <ScheduleSegmentedSlider value={scheduleMode} size="normal" disabled={saving} onChange={setScheduleMode} />
+          <span className="muted tiny">开启：参与轮询；挂机：仅后台保活与 TOS 重检，不计入 New API 统计；暂停：停止调度。</span>
         </div>
         <div className="field">
           <label htmlFor="admin-tier">账号类型</label>

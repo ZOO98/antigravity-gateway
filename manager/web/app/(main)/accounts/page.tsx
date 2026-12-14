@@ -9,11 +9,11 @@ import { EditAccountDialog } from '@/components/accounts/edit-account-dialog';
 import { AccountCard } from '@/components/accounts/account-card';
 import { LayersGlyph, ShieldGlyph, ShuffleGlyph, TierSwatch, XGlyph } from '@/components/accounts/account-marks';
 import { api, ApiError } from '@/lib/api';
-import { applyAccountEnabledPatch } from '@/lib/account-state';
+import { applyAccountSchedulePatch } from '@/lib/account-state';
 import {
   ACCOUNT_FILTERS_STORAGE_KEY, ADMIN_TIERS, DEFAULT_ACCOUNT_FILTERS, HEALTH_FILTERS, SCHEDULE_FILTERS,
   accountHealth, accountPlan, matchesHealth, matchesSchedule, matchesTier, parseStoredFilters, regionSummary, sortAccounts, tierLabel, tosReviewDue,
-  type AccountFilters
+  type AccountFilters, type ScheduleKey
 } from '@/lib/account-presentation';
 import { useAuth } from '@/lib/auth';
 import type { Account, AccountsResponse, ProxySnapshot } from '@/lib/types';
@@ -201,20 +201,22 @@ export default function AccountsPage() {
     void load();
   }, [load, notify]);
 
-  async function toggleEnabled(account: Account) {
+  async function changeSchedule(account: Account, nextMode: ScheduleKey) {
     if (togglingIds.includes(account.id)) return;
-    const nextEnabled = !account.enabled;
+    const nextEnabled = nextMode !== 'paused';
+    const nextKeepalive = nextMode === 'keepalive';
+    const label = nextMode === 'active' ? '已开启' : nextMode === 'keepalive' ? '已设为挂机' : '已暂停';
     setTogglingIds((current) => [...current, account.id]);
     try {
       await api(`/accounts/${encodeURIComponent(account.id)}`, {
         method: 'PATCH',
-        body: JSON.stringify({ enabled: nextEnabled, provider: account.providerType })
+        body: JSON.stringify({ enabled: nextEnabled, keepaliveOnly: nextKeepalive, provider: account.providerType })
       });
-      setData((current) => current ? { ...current, items: applyAccountEnabledPatch(current.items, account.id, nextEnabled) } : current);
-      notify(`${nextEnabled ? '已启用' : '已暂停'} ${account.email || account.id}`);
+      setData((current) => current ? { ...current, items: applyAccountSchedulePatch(current.items, account.id, nextEnabled, nextKeepalive) } : current);
+      notify(`${label} ${account.email || account.id}`);
       await load();
     } catch (err) {
-      notify(err instanceof ApiError || err instanceof Error ? err.message : `${nextEnabled ? '启用' : '暂停'}失败`, true);
+      notify(err instanceof ApiError || err instanceof Error ? err.message : '切换调度模式失败', true);
     } finally {
       setTogglingIds((current) => current.filter((id) => id !== account.id));
     }
@@ -382,7 +384,7 @@ export default function AccountsPage() {
           {items.map((account) => <AccountCard key={`${account.providerType}:${account.id}`} account={account} proxies={proxies} proxyError={proxyError} now={now} canEdit={canEdit}
             toggling={togglingIds.includes(account.id)} checking={busyId === account.id} planChecking={planCheckingId === account.id}
             recheckBlocked={Boolean(busyId) || Boolean(batch)} planRecheckBlocked={planChecking || Boolean(planCheckingId)}
-            onToggle={() => void toggleEnabled(account)} onEdit={() => setEditing(account)} onRecheck={() => void recheck(account)}
+            onChangeSchedule={(mode) => void changeSchedule(account, mode)} onEdit={() => setEditing(account)} onRecheck={() => void recheck(account)}
             onRecheckPlan={() => void recheckPlans(account)}
             onDelete={() => { setDeleting(account); setConfirm(''); }} />)}
         </div> : <div className="panel account-empty"><h2>{error ? '暂时无法读取账号' : data?.items.length ? '没有匹配的账号' : '还没有账号'}</h2>

@@ -1,5 +1,5 @@
 export function isErrorAccountState(state: string): boolean {
-  return state !== 'available' && state !== 'cooldown' && state !== 'disabled';
+  return state !== 'available' && state !== 'cooldown' && state !== 'disabled' && state !== 'unknown' && state !== '';
 }
 
 export function matchesAccountStateFilter(state: string, filter: string): boolean {
@@ -31,6 +31,23 @@ export function applyAccountEnabledPatch<T extends { id: string; enabled: boolea
         ? 'available'
         : item.state;
     return { ...item, enabled, state: nextState };
+  });
+}
+
+export function applyAccountSchedulePatch<T extends { id: string; enabled: boolean; keepaliveOnly?: boolean; state: string }>(
+  items: T[],
+  id: string,
+  enabled: boolean,
+  keepaliveOnly: boolean
+): T[] {
+  return items.map((item) => {
+    if (item.id !== id) return item;
+    const nextState = !enabled
+      ? 'disabled'
+      : item.state === 'disabled'
+        ? 'available'
+        : item.state;
+    return { ...item, enabled, keepaliveOnly, state: nextState };
   });
 }
 

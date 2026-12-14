@@ -13,7 +13,7 @@ import { lowestOverall } from '@/lib/quota';
 import type { Account, Overview } from '@/lib/types';
 
 function stateBadge(account: Account) {
-  if (account.state === 'available') return <span className="badge green"><span className="dot" />可用</span>;
+  if (account.state === 'available' || account.state === 'unknown' || !account.state) return <span className="badge green"><span className="dot" />可用</span>;
   if (account.state === 'cooldown') return <span className="badge amber"><span className="dot amber" />冷却</span>;
   if (account.state === 'disabled') return <span className="badge"><span className="dot gray" />禁用</span>;
   return <span className="badge red" title={account.healthMessage || account.lastError || ''}><span className="dot red" />{accountStateLabel(account.state)}</span>;

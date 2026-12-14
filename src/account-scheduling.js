@@ -11,6 +11,7 @@ const SESSION_TTL_MS = Math.max(0, Number.isFinite(configuredSeconds)
   ? configuredSeconds : DEFAULT_SESSION_TTL_SECONDS) * 1000;
 const SESSION_CAPACITY = 2000;
 const QUOTA_TTL_MS = 30 * 60_000;
+const QUOTA_STALE_MS = 2 * 60 * 60_000;
 const QUOTA_RETRY_MS = 5 * 60_000;
 // Legacy minimum floor: weekly and unclassified windows retain 5%.
 const QUOTA_RESERVE_FRACTION = 0.05;
@@ -205,7 +206,7 @@ function weightedPickWithRanks(ranks, weights) {
 }
 
 module.exports = {
-  SESSION_TTL_MS, SESSION_CAPACITY, QUOTA_TTL_MS, QUOTA_RETRY_MS, TRANSIENT_COOLDOWN_MS,
+  SESSION_TTL_MS, SESSION_CAPACITY, QUOTA_TTL_MS, QUOTA_STALE_MS, QUOTA_RETRY_MS, TRANSIENT_COOLDOWN_MS,
   QUOTA_RESERVE_FRACTION, ACTIVE_QUOTA_REFRESH_MS, LOW_QUOTA_REFRESH_MS,
   FIVE_HOUR_RESERVE_FRACTION, quotaWindow, quotaReserveFraction,
   AFFINITY_MAX_TURNS, AFFINITY_LOW_QUOTA_TURNS, LOW_QUOTA_FRACTION, affinityTurnLimit,

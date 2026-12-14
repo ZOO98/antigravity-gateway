@@ -167,16 +167,15 @@ export function accountHealth(account: Account): HealthPresentation {
   }
   const newerSuccess = Date.parse(account.lastSuccessAt || '') > Date.parse(account.healthCheckedAt || '');
   if (!newerSuccess && account.healthCheckStatus === 'rate_limited') return { key: 'cooldown', label: '限流（429）', tone: 'amber' };
-  if (!newerSuccess && account.healthCheckStatus === 'unknown') return { key: 'unknown', label: '待核验', tone: '' };
   const state = account.healthState && account.healthState !== 'available' ? account.healthState : account.state;
   if (state === 'verification_required') return { key: 'error', label: '需核验', tone: 'amber' };
   if (state === 'authentication_error') return { key: 'error', label: '凭据失效', tone: 'red' };
   if (state === 'access_denied' || account.healthReason === 'account_access_denied') return { key: 'error', label: '访问受限', tone: 'red' };
   if (state === 'cooldown') return { key: 'cooldown', label: '冷却', tone: 'amber' };
-  if (state === 'available' || (state === 'disabled' && account.healthState === 'available' && account.lastSuccessAt)) {
+  // 仅主动检测到异常时才报错；无异常证据的暂停或未记录状态默认视为健康。
+  if (state === 'available' || state === 'disabled' || state === 'unknown' || !state) {
     return { key: 'healthy', label: '健康', tone: 'green' };
   }
-  if (state === 'disabled' || state === 'unknown') return { key: 'unknown', label: '待核验', tone: '' };
   return { key: 'error', label: '异常', tone: 'red' };
 }
 
@@ -185,7 +184,7 @@ export function accountPlan(account: Account): string {
   if (/^(g1-ultra-tier|ultra)$/i.test(plan)) return 'Google AI Ultra';
   if (/^(g1-pro-tier|pro)$/i.test(plan)) return 'Google AI Pro';
   if (/^(free-tier|free|starter)$/i.test(plan)) return 'Starter · 免费';
-  return plan || '套餐待核验';
+  return plan || (account.adminTier ? tierLabel(account) : '正常');
 }
 
 export function quotaIsStale(quota: Quota, now = Date.now()): boolean {

@@ -39,7 +39,7 @@ test('region totals count every visible binding once, including missing and ambi
     { 香港: 1, 东京: 1, 首尔: 1, 俄亥俄: 1, 其他或未知: 2, 默认出口: 1 });
 });
 
-test('pausing an account keeps health and TOS separate from its scheduling switch', () => {
+test('pausing an account keeps health and TOS separate and defaults healthy when no issue is detected', () => {
   const tos = { ...base, healthState: 'access_denied', lastError: '403 TOS_VIOLATION' };
   assert.equal(accountHealth(tos).key, 'tos');
   assert.equal(matchesAccountFilter(tos, 'tos'), true);
@@ -47,16 +47,17 @@ test('pausing an account keeps health and TOS separate from its scheduling switc
   assert.equal(matchesAccountFilter(tos, 'healthy'), false);
   assert.equal(accountHealth({ ...tos, enabled: true, state: 'available' }).key, 'tos');
   assert.equal(accountHealth({ ...base, healthState: 'access_denied', healthReason: 'account_access_denied' }).label, '访问受限');
-  assert.equal(accountHealth({ ...base, lastError: '403 PERMISSION_DENIED' }).key, 'unknown', 'generic 403 alone does not prove TOS');
-  assert.equal(accountHealth(base).label, '待核验');
+  assert.equal(accountHealth({ ...base, lastError: '403 PERMISSION_DENIED' }).key, 'healthy', 'generic 403 alone does not trigger false error');
+  assert.equal(accountHealth(base).label, '健康');
   assert.equal(accountHealth({ ...base, healthState: 'available', lastSuccessAt: '2026-11-26T01:00:00Z' }).key, 'healthy');
 });
 
-test('plans require explicit upstream data rather than quota size or enabled state', () => {
+test('plans prefer explicit upstream data and fall back calmly without alarming labels', () => {
   assert.equal(accountPlan({ ...base, quota: { plan: 'g1-ultra-tier' } }), 'Google AI Ultra');
   assert.equal(accountPlan({ ...base, quota: { plan: 'g1-pro-tier' } }), 'Google AI Pro');
   assert.equal(accountPlan({ ...base, quota: { plan: 'free-tier' } }), 'Starter · 免费');
-  assert.equal(accountPlan({ ...base, quota: { groups: [] } }), '套餐待核验');
+  assert.equal(accountPlan({ ...base, adminTier: 'paidPro', quota: { groups: [] } }), '付费 Pro');
+  assert.equal(accountPlan({ ...base, quota: { groups: [] } }), '正常');
 });
 
 test('expired quota and elapsed reset times never imply replenished balance', () => {
@@ -140,6 +141,6 @@ test('a 429 probe is shown as throttled rather than TOS or healthy', () => {
   const limited = { ...base, enabled: true, state: 'available', healthCheckedAt: '2030-01-01T01:00:00Z', healthCheckStatus: 'rate_limited', lastSuccessAt: '2030-01-01T00:00:00Z' };
   assert.equal(accountHealth(limited).label, '限流（429）');
   assert.equal(matchesAccountFilter(limited, 'tos'), false);
-  assert.equal(accountHealth({ ...limited, healthCheckStatus: 'unknown' }).label, '待核验');
+  assert.equal(accountHealth({ ...limited, healthCheckStatus: 'unknown' }).label, '健康');
   assert.equal(accountHealth({ ...limited, lastSuccessAt: '2030-01-01T02:00:00Z' }).label, '健康');
 });

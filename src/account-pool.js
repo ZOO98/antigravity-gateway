@@ -311,12 +311,14 @@ class AccountPool {
       const tiersFile = path.join(path.dirname(this.stateFile), 'account-tiers.json');
       const tiers = {};
       const keepalive = [];
+      const excluded = [];
       for (const entry of this.entries.values()) {
         tiers[entry.account.id] = entry.account.adminTier || '';
         if (entry.account.keepaliveOnly === true) keepalive.push(entry.account.id);
+        else if (entry.account.enabled === false || !this.isAccountHealthy(entry)) excluded.push(entry.account.id);
       }
       this.fs.mkdirSync(path.dirname(tiersFile), { recursive: true });
-      this.fs.writeFileSync(tiersFile, JSON.stringify({ tiers, keepalive }, null, 2) + '\n', { mode: 0o600 });
+      this.fs.writeFileSync(tiersFile, JSON.stringify({ tiers, keepalive, excluded }, null, 2) + '\n', { mode: 0o600 });
     } catch {}
   }
 

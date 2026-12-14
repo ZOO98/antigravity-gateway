@@ -683,7 +683,7 @@ html[data-view="mobile"] .dock a:hover { background: transparent; }
   padding: 0 6px;
   border-radius: 3px;
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 500;
   line-height: 1;
   letter-spacing: 0.01em;
   white-space: nowrap;
@@ -691,14 +691,14 @@ html[data-view="mobile"] .dock a:hover { background: transparent; }
   border: 1px solid transparent;
 }
 .tier-tag .tier-warn {
-  width: 5px; height: 5px; border-radius: 1.5px; background: #f59e0b; margin-left: 4px; flex-shrink: 0;
+  width: 5px; height: 5px; border-radius: 1.5px; background: #d97706; margin-left: 4px; flex-shrink: 0;
 }
-.tier-ultra20x { background: #3b1764; color: #fef08a; border-color: #5b21b6; }
-.tier-ultra5x { background: #f5f3ff; color: #6d28d9; border-color: #c4b5fd; }
-.tier-paidPro { background: #ecfdf5; color: #047857; border-color: #6ee7b7; }
-.tier-trialPro { background: #fffbeb; color: #b45309; border: 1px dashed #f59e0b; }
-.tier-free { background: #f4f4f5; color: #52525b; border-color: #d4d4d8; }
-.tier-none { background: transparent; color: #a1a1aa; border: 1px dashed #d4d4d8; }
+.tier-ultra20x { background: #f4f1fa; color: #71648d; border-color: #e2dcf0; }
+.tier-ultra5x { background: #f7f5fb; color: #82779c; border-color: #eae5f5; }
+.tier-paidPro { background: #f2f7f4; color: #587c6e; border-color: #d6e4dd; }
+.tier-trialPro { background: #faf7f1; color: #8f7956; border: 1px dashed #e2d5bd; }
+.tier-free { background: #f6f6f7; color: #7d7d86; border-color: #e5e5e8; }
+.tier-none { background: transparent; color: #a1a1aa; border: 1px dashed #e4e4e7; }
 
 .argon-mark {
   display: inline-grid;
@@ -791,6 +791,84 @@ html[data-view="mobile"] .dock a:hover { background: transparent; }
 .acc-card-head .switch.compact { width: 32px; height: 18px; flex-shrink: 0; }
 .acc-card-head .switch.compact:after { top: 2px; left: 2px; width: 14px; height: 14px; }
 .acc-card-head .switch.compact.on:after { transform: translateX(14px); }
+
+/* 三段式调度滑块（对齐小程序浅底分段滑块风格） */
+.sched-slider {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  width: 112px;
+  height: 24px;
+  padding: 2px;
+  border: 1px solid #d4e2db;
+  border-radius: 8px;
+  background: #f3f7f5;
+  flex-shrink: 0;
+  user-select: none;
+  box-sizing: border-box;
+}
+.sched-slider.normal {
+  width: 100%;
+  max-width: 264px;
+  height: 34px;
+  padding: 3px;
+  border-radius: 10px;
+}
+.sched-slider.busy { opacity: 0.65; }
+.sched-slider-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  bottom: 2px;
+  width: calc((100% - 4px) / 3);
+  border-radius: 6px;
+  background: #143b32;
+  box-shadow: 0 1px 3px rgba(20, 59, 50, 0.16);
+  transition: transform 0.18s cubic-bezier(0.2, 0.8, 0.2, 1), background-color 0.18s ease;
+  pointer-events: none;
+}
+.sched-slider.normal .sched-slider-thumb {
+  top: 3px;
+  left: 3px;
+  bottom: 3px;
+  width: calc((100% - 6px) / 3);
+  border-radius: 7px;
+}
+.sched-slider[data-mode="keepalive"] .sched-slider-thumb {
+  background: #1d4ed8;
+  box-shadow: 0 1px 3px rgba(29, 78, 216, 0.18);
+}
+.sched-slider[data-mode="paused"] .sched-slider-thumb {
+  background: #52525b;
+  box-shadow: 0 1px 3px rgba(82, 82, 91, 0.16);
+}
+.sched-slider-btn {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  height: 100%;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #70847b;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 0.16s ease, transform 0.12s ease;
+}
+.sched-slider.normal .sched-slider-btn {
+  font-size: 13px;
+  border-radius: 7px;
+}
+.sched-slider-btn:active:not(:disabled) { transform: scale(0.96); }
+.sched-slider-btn.is-active { color: #ffffff; }
+.sched-slider-btn:disabled { cursor: not-allowed; }
 
 .acc-card-status {
   display: flex;
@@ -1101,6 +1179,9 @@ html[data-view="mobile"] .acc-panel[data-m-open='ops'] .acc-panel-top {
   html[data-view="mobile"] .acc-card-head .switch.compact { width: 36px; height: 21px; }
   html[data-view="mobile"] .acc-card-head .switch.compact:after { top: 2.5px; left: 2.5px; width: 16px; height: 16px; }
   html[data-view="mobile"] .acc-card-head .switch.compact.on:after { transform: translateX(15px); }
+  html[data-view="mobile"] .sched-slider { width: 126px; height: 28px; padding: 2.5px; border-radius: 9px; }
+  html[data-view="mobile"] .sched-slider-thumb { top: 2.5px; left: 2.5px; bottom: 2.5px; width: calc((100% - 5px) / 3); border-radius: 6.5px; }
+  html[data-view="mobile"] .sched-slider-btn { font-size: 11.5px; }
   html[data-view="mobile"] .acc-card-status { flex-wrap: wrap; gap: 6px 8px; margin-top: 7px; }
   html[data-view="mobile"] .tier-tag { height: 21px; padding: 0 7px; font-size: 11.5px; }
   html[data-view="mobile"] .acc-mark { font-size: 12px; }
