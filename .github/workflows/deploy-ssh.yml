@@ -1,0 +1,232 @@
+name: Deploy via SSH
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "README*.md"
+      - "CHANGELOG.md"
+      - "CONTRIBUTING.md"
+      - "docs/**"
+  workflow_dispatch:
+    inputs:
+      deploy_mode:
+        description: "Override DEPLOY_MODE (source / docker)"
+        required: false
+        default: ""
+      skip_tests:
+        description: "Skip pre-deploy unit tests"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-ssh-antigravity-gateway
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build, Test & Deploy to Server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check deployment configuration
+        id: config
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          DEPLOY_DIR: ${{ vars.DEPLOY_DIR }}
+          DEPLOY_MODE_VAR: ${{ vars.DEPLOY_MODE }}
+          DEPLOY_MODE_INPUT: ${{ inputs.deploy_mode }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [ -n "$SSH_HOST" ] || missing+=("secrets.SSH_HOST")
+          [ -n "$SSH_USER" ] || missing+=("secrets.SSH_USER")
+          [ -n "$SSH_PRIVATE_KEY" ] || missing+=("secrets.SSH_PRIVATE_KEY")
+          [ -n "$DEPLOY_DIR" ] || missing+=("vars.DEPLOY_DIR")
+
+          if [ "${#missing[@]}" -gt 0 ]; then
+            msg="Missing SSH deployment config: ${missing[*]}. Configure them in Repository Settings -> Secrets and variables -> Actions."
+            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              echo "::error::$msg"
+              exit 1
+            fi
+            echo "::notice::$msg Skipping auto-deploy."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          mode="${DEPLOY_MODE_INPUT:-${DEPLOY_MODE_VAR:-source}}"
+          case "$mode" in
+            source|docker) ;;
+            *)
+              echo "::error::Invalid DEPLOY_MODE '$mode' (expected 'source' or 'docker')."
+              exit 1
+              ;;
+          esac
+
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        if: steps.config.outputs.ready == 'true'
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        if: steps.config.outputs.ready == 'true' && inputs.skip_tests != true
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Pre-deploy syntax & unit test gate
+        if: steps.config.outputs.ready == 'true' && inputs.skip_tests != true
+        run: |
+          npm ci
+          npm run check
+          npm test
+
+      - name: Configure SSH key
+        if: steps.config.outputs.ready == 'true'
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          key_file="$RUNNER_TEMP/deploy_ssh_key"
+          known_hosts_file="$RUNNER_TEMP/deploy_known_hosts"
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > "$key_file"
+          chmod 600 "$key_file"
+
+          if [ -n "$SSH_KNOWN_HOSTS" ]; then
+            printf '%s\n' "$SSH_KNOWN_HOSTS" | tr -d '\r' > "$known_hosts_file"
+            chmod 600 "$known_hosts_file"
+            echo "SSH_HOST_KEY_OPT=-o StrictHostKeyChecking=yes -o UserKnownHostsFile=$known_hosts_file" >> "$GITHUB_ENV"
+          else
+            echo "SSH_HOST_KEY_OPT=-o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$known_hosts_file" >> "$GITHUB_ENV"
+          fi
+          echo "SSH_KEY_FILE=$key_file" >> "$GITHUB_ENV"
+          echo "SSH_PORT_RESOLVED=${SSH_PORT:-22}" >> "$GITHUB_ENV"
+
+      - name: Deploy over SSH
+        if: steps.config.outputs.ready == 'true'
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          DEPLOY_DIR: ${{ vars.DEPLOY_DIR }}
+          DEPLOY_MODE: ${{ steps.config.outputs.mode }}
+          SERVICE_NAME: ${{ vars.SERVICE_NAME }}
+          DEPLOY_COMMAND: ${{ vars.DEPLOY_COMMAND }}
+          HEALTHCHECK_URL: ${{ vars.HEALTHCHECK_URL }}
+          BUILD_MANAGER: ${{ vars.BUILD_MANAGER }}
+          DEPLOY_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          remote_cmd="bash -s -- $(printf '%q ' "$DEPLOY_DIR" "$DEPLOY_MODE" "$SERVICE_NAME" "$DEPLOY_COMMAND" "$HEALTHCHECK_URL" "${BUILD_MANAGER:-auto}" "$DEPLOY_SHA")"
+          # shellcheck disable=SC2086
+          ssh -i "$SSH_KEY_FILE" -p "$SSH_PORT_RESOLVED" $SSH_HOST_KEY_OPT \
+            -o BatchMode=yes -o ConnectTimeout=15 \
+            "${SSH_USER}@${SSH_HOST}" "$remote_cmd" <<'REMOTE_EOF'
+          set -euo pipefail
+          DEPLOY_DIR="$1"
+          DEPLOY_MODE="$2"
+          SERVICE_NAME="$3"
+          DEPLOY_COMMAND="$4"
+          HEALTHCHECK_URL="$5"
+          BUILD_MANAGER="$6"
+          DEPLOY_SHA="$7"
+
+          cd "$DEPLOY_DIR"
+          echo "[deploy] host=$(hostname) dir=$DEPLOY_DIR mode=$DEPLOY_MODE sha=$DEPLOY_SHA"
+
+          if [ ! -d .git ]; then
+            echo "[deploy] ERROR: $DEPLOY_DIR is not a git repository."
+            exit 1
+          fi
+
+          prev_sha="$(git rev-parse HEAD)"
+          git fetch origin main
+          git checkout main
+          git reset --hard origin/main
+          echo "[deploy] updated git: $prev_sha -> $(git rev-parse HEAD)"
+
+          if [ "$DEPLOY_MODE" = "docker" ]; then
+            if [ -n "$DEPLOY_COMMAND" ]; then
+              bash -lc "$DEPLOY_COMMAND"
+            else
+              docker compose up -d --build
+            fi
+          else
+            if [ ! -d node_modules ] || ! git diff --quiet "$prev_sha" HEAD -- package-lock.json package.json; then
+              npm ci --omit=dev
+            fi
+
+            should_build_mgr="false"
+            if [ "$BUILD_MANAGER" = "true" ]; then
+              should_build_mgr="true"
+            elif [ "$BUILD_MANAGER" = "auto" ]; then
+              if [ -d manager/web/.next ] || [ -d manager/server/node_modules ]; then
+                should_build_mgr="true"
+              fi
+            fi
+
+            if [ "$should_build_mgr" = "true" ]; then
+              echo "[deploy] updating manager/server and manager/web"
+              if [ ! -d manager/server/node_modules ] || ! git diff --quiet "$prev_sha" HEAD -- manager/server/package-lock.json manager/server/package.json; then
+                npm --prefix manager/server ci --omit=dev
+              fi
+              if [ ! -d manager/web/node_modules ] || ! git diff --quiet "$prev_sha" HEAD -- manager/web/package-lock.json manager/web/package.json; then
+                npm --prefix manager/web ci
+              fi
+              if [ ! -d manager/web/.next ] || ! git diff --quiet "$prev_sha" HEAD -- manager/web; then
+                npm --prefix manager/web run build
+              fi
+            fi
+
+            if [ -n "$DEPLOY_COMMAND" ]; then
+              bash -lc "$DEPLOY_COMMAND"
+            elif [ -n "$SERVICE_NAME" ]; then
+              for svc in $SERVICE_NAME; do
+                if [ "$(id -u)" -eq 0 ]; then
+                  systemctl restart "$svc"
+                  systemctl is-active --quiet "$svc"
+                else
+                  sudo -n systemctl restart "$svc"
+                  sudo -n systemctl is-active --quiet "$svc"
+                fi
+                echo "[deploy] restarted systemd service: $svc"
+              done
+            else
+              echo "[deploy] NOTE: neither DEPLOY_COMMAND nor SERVICE_NAME is set; code updated without restarting a service."
+            fi
+          fi
+
+          if [ -n "$HEALTHCHECK_URL" ]; then
+            echo "[deploy] checking health: $HEALTHCHECK_URL"
+            ok="false"
+            for i in $(seq 1 15); do
+              if curl -fsS --max-time 5 "$HEALTHCHECK_URL" >/dev/null; then
+                ok="true"
+                break
+              fi
+              sleep 2
+            done
+            if [ "$ok" != "true" ]; then
+              echo "[deploy] ERROR: healthcheck failed for $HEALTHCHECK_URL"
+              exit 1
+            fi
+            echo "[deploy] healthcheck passed"
+          fi
+          REMOTE_EOF
+
+      - name: Cleanup SSH key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/deploy_ssh_key" "$RUNNER_TEMP/deploy_known_hosts"
