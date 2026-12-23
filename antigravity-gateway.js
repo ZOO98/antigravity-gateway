@@ -63,7 +63,7 @@ const { ProviderRouter, ProviderRouterError } = require('./src/provider-router')
 const { QuotaManager } = require('./src/quota-manager');
 const { acquireDirectoryGuard } = require('./src/agy-file-lease');
 const { manageService } = require('./src/service-manager');
-const { publicModels } = require('./src/model-visibility');
+const { publicModels, isUnlistedOfficialModel } = require('./src/model-visibility');
 const { TerminalConsole, dashboard: renderUsageSummary } = require('./src/terminal-console');
 const { UsageStore } = require('./src/usage-store');
 const { SessionManager, SessionIdentityError, credentialScope, responseScope } = require('./src/session-manager');
@@ -368,8 +368,19 @@ function directAuthDescription() {
   return 'unavailable';
 }
 
+function hideUnlistedOfficialModelsEnabled() {
+  return Boolean(MODEL_SETTINGS?.hideUnlistedOfficialModels?.());
+}
+
+function modelVisibilityOptions() {
+  return {
+    hideUnlistedOfficialModels: hideUnlistedOfficialModelsEnabled(),
+    modelInfo: (id) => ACCOUNT_POOL.modelInfo?.(id) || null
+  };
+}
+
 async function availableModels(force = false, { includeDisabled = false } = {}) {
-  const visible = (items) => publicModels(items).filter(id => includeDisabled || !MODEL_SETTINGS.isDisabled(id));
+  const visible = (items) => publicModels(items, modelVisibilityOptions()).filter(id => includeDisabled || !MODEL_SETTINGS.isDisabled(id));
   if (force) cloudcodeModelCache.at = 0;
   const fresh = Date.now() - modelCache.at < MODEL_CACHE_MS;
   const backingOff = modelCache.error && Date.now() - modelCache.attemptedAt < 5000;
@@ -397,13 +408,13 @@ async function availableModels(force = false, { includeDisabled = false } = {}) 
 
 async function availableCloudCodeModels() {
   if (Date.now() - cloudcodeModelCache.at < MODEL_CACHE_MS && cloudcodeModelCache.models.length) {
-    return publicModels(cloudcodeModelCache.models);
+    return publicModels(cloudcodeModelCache.models, modelVisibilityOptions());
   }
   const models = usesDirectTransport()
     ? await ACCOUNT_POOL.listModels(undefined, { force: true })
     : await listModels({ agyPath: AGY_PATH, prefixArgs: AGY_PREFIX_ARGS });
   cloudcodeModelCache = { at: Date.now(), models };
-  return publicModels(models);
+  return publicModels(models, modelVisibilityOptions());
 }
 
 function preferredFastModel(models) {
@@ -415,6 +426,9 @@ function checkModelAccess(model) {
   if (MODEL_SETTINGS.isDisabled(model)) {
     throw new GatewayError(`模型 ${model} 已在管理后台停用。`, { code: 'model_disabled', status: 404 });
   }
+  if (hideUnlistedOfficialModelsEnabled() && isUnlistedOfficialModel(model, ACCOUNT_POOL.modelInfo?.(model))) {
+    throw new GatewayError(`模型 ${model} 属于未列出的官方内部模型，已根据策略隐藏。`, { code: 'model_hidden', status: 404 });
+  }
   return model;
 }
 
@@ -424,7 +438,26 @@ async function resolveModel(requested, { preferFast = false, image = false } = {
   const log = requestContext();
   if (log && !log.model) log.model = original;
   checkModelAccess(original);
-  const mapped = Object.hasOwn(aliases, original) ? aliases[original] : original;
+  const hasExplicitAlias = Object.hasOwn(aliases, original);
+  let mapped = hasExplicitAlias ? aliases[original] : original;
+  // Codex Desktop 0.179+ emits internal OpenAI helper slugs (e.g. gpt-6-luna
+  // for background titles/summaries and gpt-6.1-terra for background workers).
+  if (!hasExplicitAlias && /^gpt-(?:5\.\d+|6(?:\.\d+)?)-(?:luna|terra)$/i.test(original)) {
+    if (/-luna$/i.test(original)) {
+      try { mapped = preferredFastModel(await availableCloudCodeModels()); }
+      catch { mapped = FAST_MODEL || DEFAULT_MODEL; }
+    } else {
+      mapped = DEFAULT_MODEL;
+    }
+  }
+  // Versionless gemini-helium resolves to an exact discovered gemini-helium
+  // entry when present, or the preferred discovered gemini-helium tier.
+  if (!hasExplicitAlias && /^gemini-helium$/i.test(mapped) && cloudcodeModelCache.models.length
+    && !cloudcodeModelCache.models.includes(mapped)) {
+    const discoveredHelium = ['gemini-helium-medium', 'gemini-helium-high', 'gemini-helium-low', 'gemini-helium-xhigh']
+      .find((candidate) => cloudcodeModelCache.models.includes(candidate));
+    if (discoveredHelium) mapped = discoveredHelium;
+  }
   if (mapped !== original) checkModelAccess(mapped);
   let model = image ? imageModelName(mapped) : mapped;
   if (preferFast) {

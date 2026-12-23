@@ -7,6 +7,7 @@ const addFormats = require('ajv-formats');
 
 const MAX_SCHEMA_BYTES = 1024 * 1024;
 const MAX_SCHEMA_DEPTH = 64;
+const MAX_REF_EXPANSION_NODES = 10_000;
 const CACHE_CAPACITY = 256;
 const CACHE_BYTES = 8 * 1024 * 1024;
 let cacheBytes = 0;
@@ -27,6 +28,85 @@ function assertSchemaDepth(value, depth = 0) {
   // Limit the entire JSON structure, including const/enum/default data, even
   // when the root explicitly declares its dialect.
   for (const child of Object.values(value)) assertSchemaDepth(child, depth + 1);
+}
+
+function resolveLocalJsonPointer(root, ref) {
+  if (typeof ref !== 'string' || !ref.startsWith('#')) return undefined;
+  if (ref === '#' || ref === '#/') return root;
+  if (!ref.startsWith('#/')) return undefined;
+  const segments = ref.slice(2).split('/').map((segment) => {
+    try {
+      return decodeURIComponent(segment).replace(/~1/g, '/').replace(/~0/g, '~');
+    } catch {
+      return segment.replace(/~1/g, '/').replace(/~0/g, '~');
+    }
+  });
+  let current = root;
+  for (const key of segments) {
+    if (!current || typeof current !== 'object' || !Object.hasOwn(current, key)) return undefined;
+    current = current[key];
+  }
+  return current;
+}
+
+// Guard against diamond $ref DAG blowup (e.g. d0 -> 2x d1 -> 4x d2 -> ... -> 2^N)
+// by counting total expanded schema nodes across all $ref dereferences while
+// allowing genuine recursive cycles to stop without false positives.
+function assertSchemaRefExpansionBudget(root, maxNodes = MAX_REF_EXPANSION_NODES) {
+  if (!root || typeof root !== 'object') return;
+  let nodes = 0;
+  const activeRefs = new Set();
+  const singleSchemas = ['additionalProperties', 'additionalItems', 'unevaluatedProperties',
+    'unevaluatedItems', 'propertyNames', 'contains', 'not', 'if', 'then', 'else', 'contentSchema'];
+  const schemaMaps = ['properties', 'patternProperties', 'dependentSchemas', 'dependencies'];
+  const schemaArrays = ['allOf', 'anyOf', 'oneOf', 'prefixItems'];
+
+  function visit(node) {
+    if (!node || typeof node !== 'object') return;
+    nodes += 1;
+    if (nodes > maxNodes) {
+      throw new SchemaContractError('JSON Schema $ref 展开节点数超过上限。');
+    }
+    if (Array.isArray(node)) {
+      for (const child of node) visit(child);
+      return;
+    }
+    if (typeof node.$ref === 'string' && node.$ref.startsWith('#')) {
+      const ref = node.$ref;
+      if (!activeRefs.has(ref)) {
+        const target = resolveLocalJsonPointer(root, ref);
+        if (target && typeof target === 'object') {
+          activeRefs.add(ref);
+          try {
+            visit(target);
+          } finally {
+            activeRefs.delete(ref);
+          }
+        }
+      }
+    }
+    for (const key of singleSchemas) {
+      if (Object.hasOwn(node, key)) visit(node[key]);
+    }
+    for (const key of schemaMaps) {
+      const map = node[key];
+      if (map && typeof map === 'object' && !Array.isArray(map)) {
+        for (const child of Object.values(map)) visit(child);
+      }
+    }
+    for (const key of schemaArrays) {
+      if (Array.isArray(node[key])) {
+        for (const child of node[key]) visit(child);
+      }
+    }
+    if (Array.isArray(node.items)) {
+      for (const child of node.items) visit(child);
+    } else if (node.items && typeof node.items === 'object') {
+      visit(node.items);
+    }
+  }
+
+  visit(root);
 }
 
 function dialectFor(schema) {
@@ -108,6 +188,7 @@ function compileSchema(schema) {
   }
   const copy = JSON.parse(serialized);
   assertSchemaDepth(copy);
+  assertSchemaRefExpansionBudget(copy);
   const dialect = dialectFor(copy);
   if (!validators.has(dialect)) validators.set(dialect, createValidator(dialect));
   const validator = validators.get(dialect);
@@ -135,4 +216,5 @@ function validateSchema(value, schema) {
 }
 
 module.exports = { compileSchema, validateSchema, SchemaContractError,
-  MAX_SCHEMA_BYTES, MAX_SCHEMA_DEPTH };
+  assertSchemaRefExpansionBudget, resolveLocalJsonPointer,
+  MAX_SCHEMA_BYTES, MAX_SCHEMA_DEPTH, MAX_REF_EXPANSION_NODES };

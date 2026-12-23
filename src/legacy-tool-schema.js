@@ -1,4 +1,5 @@
 'use strict';
+const { MAX_REF_EXPANSION_NODES, resolveLocalJsonPointer } = require('./schema-engine');
 const MAX_TOOL_SCHEMA_DEPTH = 32;
 
 function mergeToolSchema(target, source) {
@@ -33,11 +34,36 @@ function unionCandidateScore(schema) {
   return score;
 }
 
-function cleanToolSchema(schema, depth = 0) {
-  if (depth > MAX_TOOL_SCHEMA_DEPTH) return { type: 'object' };
+function cleanToolSchema(schema, depth = 0, ctx = null) {
+  const state = ctx || {
+    root: schema && typeof schema === 'object' ? schema : null,
+    nodes: 0,
+    maxNodes: MAX_REF_EXPANSION_NODES,
+    activeRefs: new Set()
+  };
+  state.nodes += 1;
+  if (depth > MAX_TOOL_SCHEMA_DEPTH || state.nodes > state.maxNodes) return { type: 'object' };
   if (schema === true) return { type: 'string' };
   if (!schema || schema === false || typeof schema !== 'object') return { type: 'object' };
-  if (Array.isArray(schema)) return schema.map((item) => cleanToolSchema(item, depth + 1));
+  if (Array.isArray(schema)) return schema.map((item) => cleanToolSchema(item, depth + 1, state));
+
+  if (typeof schema.$ref === 'string' && schema.$ref.startsWith('#') && state.root) {
+    const ref = schema.$ref;
+    if (state.activeRefs.has(ref)) return { type: 'object' };
+    const target = resolveLocalJsonPointer(state.root, ref);
+    if (target && typeof target === 'object') {
+      state.activeRefs.add(ref);
+      try {
+        const resolved = cleanToolSchema(target, depth + 1, state);
+        const siblingEntries = Object.entries(schema).filter(([k]) => k !== '$ref');
+        if (!siblingEntries.length) return resolved;
+        const siblingCleaned = cleanToolSchema(Object.fromEntries(siblingEntries), depth + 1, state);
+        return mergeToolSchema(siblingCleaned, resolved);
+      } finally {
+        state.activeRefs.delete(ref);
+      }
+    }
+  }
 
   let output = {};
   for (const key of ['description', 'enum', 'nullable', 'required', 'additionalProperties']) {
@@ -59,25 +85,25 @@ function cleanToolSchema(schema, depth = 0) {
 
   if (schema.properties && typeof schema.properties === 'object' && !Array.isArray(schema.properties)) {
     output.properties = Object.fromEntries(Object.entries(schema.properties)
-      .map(([name, value]) => [name, cleanToolSchema(value, depth + 1)]));
+      .map(([name, value]) => [name, cleanToolSchema(value, depth + 1, state)]));
   }
 
   if (Array.isArray(schema.items)) {
     // Draft-07 tuple schemas use an array in `items`; project them onto the
     // Draft 2020-12 shape understood by current clients before adding the
     // homogeneous fallback required by the Cloud Code schema validator.
-    output.prefixItems = schema.items.map((item) => cleanToolSchema(item, depth + 1));
+    output.prefixItems = schema.items.map((item) => cleanToolSchema(item, depth + 1, state));
   } else if (schema.items && typeof schema.items === 'object') {
-    output.items = cleanToolSchema(schema.items, depth + 1);
+    output.items = cleanToolSchema(schema.items, depth + 1, state);
   }
 
   if (Array.isArray(schema.prefixItems)) {
-    output.prefixItems = schema.prefixItems.map((item) => cleanToolSchema(item, depth + 1));
+    output.prefixItems = schema.prefixItems.map((item) => cleanToolSchema(item, depth + 1, state));
   }
 
   if (Array.isArray(schema.allOf)) {
     for (const branch of schema.allOf) {
-      output = mergeToolSchema(output, cleanToolSchema(branch, depth + 1));
+      output = mergeToolSchema(output, cleanToolSchema(branch, depth + 1, state));
     }
   }
 
@@ -88,7 +114,7 @@ function cleanToolSchema(schema, depth = 0) {
       : [];
   if (unionSource.length) {
     const nullable = unionSource.some((item) => item?.type === 'null');
-    const variants = unionSource.map((item) => cleanToolSchema(item, depth + 1));
+    const variants = unionSource.map((item) => cleanToolSchema(item, depth + 1, state));
     const candidate = variants
       .filter((item) => item?.type !== 'null')
       .sort((left, right) => unionCandidateScore(right) - unionCandidateScore(left))[0];
@@ -106,4 +132,4 @@ function cleanToolSchema(schema, depth = 0) {
   return output;
 }
 
-module.exports = {cleanToolSchema};
+module.exports = { cleanToolSchema, MAX_REF_EXPANSION_NODES };

@@ -7,6 +7,7 @@ const path = require('node:path');
 
 const { QUOTA_TTL_MS: REFRESH_INTERVAL_MS, QUOTA_STALE_MS,
   QUOTA_RETRY_MS: TARGETED_REFRESH_MIN_INTERVAL_MS, boundedQuotaRefreshMs } = require('./account-scheduling');
+const { applyAccountTrackHeader } = require('./oauth-clients');
 const LOAD_PATH = '/v1internal:loadCodeAssist';
 const MODELS_PATH = '/v1internal:fetchAvailableModels';
 const USAGE_PATH = '/v1internal:retrieveUserQuotaSummary';
@@ -17,18 +18,26 @@ function creditSnapshot(body) {
   const credit = credits.find((item) => String(item?.creditType || '').toUpperCase() === 'GOOGLE_ONE_AI');
   const amount = Number(credit?.creditAmount);
   const minimum = Number(credit?.minimumCreditAmountForUsage);
+  const plan = String(paidTier.id || body?.currentTier?.id || body?.workspaceTier?.id || '');
+  const isWorkspaceUser = body?.isWorkspaceUser === true
+    || body?.is_workspace_user === true
+    || /^ws[-_]/i.test(plan)
+    || Boolean(body?.workspaceTier?.id);
   return {
-    plan: String(paidTier.id || body?.currentTier?.id || ''),
+    plan,
     creditType: credit ? 'GOOGLE_ONE_AI' : '',
     creditAmount: Number.isFinite(amount) ? amount : null,
     minimumCreditAmountForUsage: Number.isFinite(minimum) ? minimum : null,
-    available: credit && Number.isFinite(amount) && Number.isFinite(minimum) ? amount >= minimum : null
+    available: credit && Number.isFinite(amount) && Number.isFinite(minimum) ? amount >= minimum : null,
+    ...(isWorkspaceUser ? { isWorkspaceUser: true } : {})
   };
 }
 
-function planFamily(plan) {
+function planFamily(plan, { isWorkspaceUser = false } = {}) {
   const value = String(plan || '').trim();
   if (/^(g1-ultra-tier|ultra)$/i.test(value)) return 'ultra';
+  if (/^(g1-plus-tier|plus)$/i.test(value)) return 'plus';
+  if (isWorkspaceUser || /^(?:ws[-_]|workspace[-_])/i.test(value)) return 'workspace';
   if (/^(g1-pro-tier|pro)$/i.test(value)) return 'pro';
   if (/^(free-tier|free|starter)$/i.test(value)) return 'free';
   return '';
@@ -37,12 +46,20 @@ function planFamily(plan) {
 // 根据上游真实套餐推导 adminTier：
 // - 上游明确为 Free 时直接同步为 free（捕获试用 Pro 到期或付费降级）
 // - 上游为 Pro 时保留用户已标注的 paidPro / trialPro，其它情况保守归为 trialPro
+// - 上游为 Plus（g1-plus-tier）时归属付费 Pro 族：保留已有 paidPro / trialPro，未标注或原为 free 时默认 paidPro
+// - 上游为 Workspace（ws-* / isWorkspaceUser）时归属付费族：保留已有付费/Ultra 标注，未标注或原为 free 时默认 paidPro
 // - 上游为 Ultra 时保留用户已标注的 ultra20x / ultra5x，其它情况归为 ultra5x
 // - 上游未返回可识别套餐时保持原值不变
-function inferAdminTier(plan, currentTier = '') {
-  const family = planFamily(plan);
+function inferAdminTier(plan, currentTier = '', { isWorkspaceUser = false } = {}) {
+  const family = planFamily(plan, { isWorkspaceUser });
   const current = String(currentTier || '');
   if (family === 'free') return 'free';
+  if (family === 'plus') return (current === 'paidPro' || current === 'trialPro') ? current : 'paidPro';
+  if (family === 'workspace') {
+    return (current === 'ultra20x' || current === 'ultra5x' || current === 'paidPro' || current === 'trialPro')
+      ? current
+      : 'paidPro';
+  }
   if (family === 'pro') return (current === 'paidPro' || current === 'trialPro') ? current : 'trialPro';
   if (family === 'ultra') return (current === 'ultra20x' || current === 'ultra5x') ? current : 'ultra5x';
   return current;
@@ -115,7 +132,7 @@ function synthesizeGroupsFromModels(models, now = Date.now()) {
     if (!Number.isFinite(remaining)) continue;
     const groupId = /^(claude|gpt|o[1-9](?:-|$))/.test(id)
       ? '3p'
-      : /^(gemini|argon)/.test(id) ? 'gemini' : '';
+      : /^(gemini|argon|helium)/.test(id) ? 'gemini' : '';
     if (!groupId) continue;
     const resetMs = Date.parse(info?.resetTime || '');
     const diff = Number.isFinite(resetMs) ? resetMs - now : NaN;
@@ -160,14 +177,18 @@ async function fetchJson(provider, token, path, body) {
   let lastError;
   for (const base of provider.baseUrls()) {
     try {
-      const response = await provider.fetchImpl(`${base}${path}`, {
-        method: 'POST', signal: AbortSignal.timeout(30_000),
-        headers: {
+      const targetUrl = `${base}${path}`;
+      const headers = typeof provider.cloudCodeHeaders === 'function'
+        ? provider.cloudCodeHeaders(token, { accept: '*/*' }, targetUrl)
+        : applyAccountTrackHeader({
           authorization: `Bearer ${token}`,
           accept: '*/*',
           'content-type': 'application/json',
           'user-agent': provider.userAgent
-        },
+        }, provider.accountTrack?.() || '', targetUrl);
+      const response = await provider.fetchImpl(targetUrl, {
+        method: 'POST', signal: AbortSignal.timeout(30_000),
+        headers,
         body: JSON.stringify(body)
       });
       const text = await response.text();
@@ -184,18 +205,20 @@ async function fetchJson(provider, token, path, body) {
 }
 
 class QuotaManager {
-  constructor({ configDir, accountPool, fsImpl = fs, intervalMs = REFRESH_INTERVAL_MS, staleTtlMs = QUOTA_STALE_MS, now = () => Date.now(), refreshConcurrency = 2 } = {}) {
+  constructor({ configDir, accountPool, fsImpl = fs, intervalMs = REFRESH_INTERVAL_MS, staleTtlMs = QUOTA_STALE_MS, now = () => Date.now(), refreshConcurrency = 2, random = Math.random } = {}) {
     this.accountPool = accountPool;
     this.fs = fsImpl;
     this.intervalMs = intervalMs;
     this.staleTtlMs = Math.max(this.intervalMs, Number(staleTtlMs) || QUOTA_STALE_MS);
     this.now = now;
+    this.random = typeof random === 'function' ? random : Math.random;
     this.refreshConcurrency = Math.max(1, Number(refreshConcurrency) || 2);
     this.directory = path.join(configDir, 'state');
     this.file = path.join(this.directory, 'quota.json');
     this.snapshots = this.load();
     this.timer = null;
     this.startupTimer = null;
+    this.staggerTimers = new Set();
     this.refreshing = null;
     this.refreshingAccounts = new Map();
     this.refreshAttempts = new Map();
@@ -220,11 +243,55 @@ class QuotaManager {
     } catch { return {}; }
   }
 
+  clearStaggerTimers() {
+    for (const timer of this.staggerTimers) clearTimeout(timer);
+    this.staggerTimers.clear();
+  }
+
+  computeStaggerDelays(count, { windowMs = Math.floor(this.intervalMs * 0.85) } = {}) {
+    if (count <= 1 || windowMs <= 0) return Array.from({ length: count }, () => 0);
+    const stepMs = Math.floor(windowMs / count);
+    const maxJitter = Math.min(5_000, Math.floor(stepMs * 0.2));
+    return Array.from({ length: count }, (_, index) => {
+      const jitter = maxJitter > 0 ? Math.floor(Math.max(0, Math.min(1, Number(this.random()) || 0)) * (maxJitter + 1)) : 0;
+      return index * stepMs + jitter;
+    });
+  }
+
+  scheduleStaggeredRefresh() {
+    this.clearStaggerTimers();
+    const allEntries = this.activeEntries();
+    const activeIds = new Set(allEntries.map((entry) => entry.account.id));
+    let pruned = false;
+    for (const id of Object.keys(this.snapshots)) {
+      if (!activeIds.has(id)) { delete this.snapshots[id]; pruned = true; }
+    }
+    if (pruned) this.save();
+    const targets = allEntries.filter((entry) => this.usableEntry(entry));
+    if (!targets.length) return [];
+    const delays = this.computeStaggerDelays(targets.length);
+    const scheduled = [];
+    for (let i = 0; i < targets.length; i += 1) {
+      const accountId = targets[i].account.id;
+      const delayMs = delays[i];
+      scheduled.push({ accountId, delayMs });
+      const timer = setTimeout(() => {
+        this.staggerTimers.delete(timer);
+        const current = this.currentEntry(accountId);
+        if (!this.usableEntry(current)) return;
+        void this.refreshAccount(accountId, { force: true, summaryOnly: false }).catch(() => {});
+      }, delayMs);
+      timer.unref?.();
+      this.staggerTimers.add(timer);
+    }
+    return scheduled;
+  }
+
   start() {
     if (this.timer) return;
-    this.timer = setInterval(() => { void this.refresh().catch(() => {}); }, this.intervalMs);
+    this.timer = setInterval(() => { this.scheduleStaggeredRefresh(); }, this.intervalMs);
     this.timer.unref?.();
-    this.startupTimer = setTimeout(() => { this.startupTimer = null; void this.refresh().catch(() => {}); }, 1000);
+    this.startupTimer = setTimeout(() => { this.startupTimer = null; this.scheduleStaggeredRefresh(); }, 1000);
     this.startupTimer.unref?.();
   }
 
@@ -233,6 +300,7 @@ class QuotaManager {
     this.startupTimer = null;
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    this.clearStaggerTimers();
   }
 
   async drain() {
@@ -316,7 +384,9 @@ class QuotaManager {
             const previousPlan = String(previous.plan || entry.account.planName || '');
             const previousTier = String(entry.account.adminTier || '');
             const detectedPlan = credits.plan || previousPlan;
-            const nextTier = credits.plan ? inferAdminTier(credits.plan, previousTier) : previousTier;
+            const nextTier = (credits.plan || credits.isWorkspaceUser)
+              ? inferAdminTier(credits.plan, previousTier, { isWorkspaceUser: credits.isWorkspaceUser === true })
+              : previousTier;
 
             // 只在健康启用账号上顺带刷新额度分组；暂停或异常账号只更新套餐，不干扰健康状态。
             let usageGroups = null;
@@ -354,7 +424,7 @@ class QuotaManager {
             };
             snapshotDirty = true;
 
-            if (credits.plan) {
+            if (credits.plan || credits.isWorkspaceUser) {
               this.accountPool.applyDetectedPlan?.(accountId, { planName: credits.plan, adminTier: nextTier });
             }
             checked.push({

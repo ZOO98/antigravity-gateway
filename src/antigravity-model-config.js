@@ -11,10 +11,38 @@ const CAPTURED_MODELS = Object.freeze({
     displayName: 'Gemini 3.8 Flash (Medium)', maxOutputTokens: 65536, supportsThinking: true, thinkingLevel: 'MEDIUM' }),
   'gemini-3.8-flash-low': Object.freeze({ model: 'MODEL_PLACEHOLDER_M320',
     displayName: 'Gemini 3.8 Flash (Low)', maxOutputTokens: 65536, supportsThinking: true, thinkingLevel: 'LOW' }),
+  'gemini-helium': Object.freeze({
+    displayName: 'Gemini Helium', maxTokens: 1048576, maxOutputTokens: 65536, supportsThinking: true, thinkingLevel: 'MEDIUM' }),
+  'gemini-helium-low': Object.freeze({
+    displayName: 'Gemini Helium (Low)', maxTokens: 1048576, maxOutputTokens: 65536, supportsThinking: true, thinkingLevel: 'LOW' }),
+  'gemini-helium-medium': Object.freeze({
+    displayName: 'Gemini Helium (Medium)', maxTokens: 1048576, maxOutputTokens: 65536, supportsThinking: true, thinkingLevel: 'MEDIUM' }),
+  'gemini-helium-high': Object.freeze({
+    displayName: 'Gemini Helium (High)', maxTokens: 1048576, maxOutputTokens: 65536, supportsThinking: true, thinkingLevel: 'HIGH' }),
+  'gemini-helium-xhigh': Object.freeze({
+    displayName: 'Gemini Helium (XHigh)', maxTokens: 1048576, maxOutputTokens: 65536, supportsThinking: true, thinkingLevel: 100 }),
   'claude-sonnet-4-6': Object.freeze({ model: 'MODEL_PLACEHOLDER_M35',
     maxOutputTokens: 64000, supportsThinking: true, thinkingBudget: 1024 }),
   'claude-opus-4-6-thinking': Object.freeze({ model: 'MODEL_PLACEHOLDER_M26',
     maxOutputTokens: 64000, supportsThinking: true, thinkingBudget: 1024 }),
+  'claude-opus-5-6-low': Object.freeze({
+    displayName: 'Claude Opus 5.6 (Low)', maxOutputTokens: 128000, supportsThinking: true, thinkingLevel: 'LOW',
+    capturedLabels: Object.freeze({ used_claude: 'true', used_claude_conservative: 'true', used_non_gemini_model: 'true' }) }),
+  'claude-opus-5-6-medium': Object.freeze({
+    displayName: 'Claude Opus 5.6 (Medium)', maxOutputTokens: 128000, supportsThinking: true, thinkingLevel: 'MEDIUM',
+    capturedLabels: Object.freeze({ used_claude: 'true', used_claude_conservative: 'true', used_non_gemini_model: 'true' }) }),
+  'claude-opus-5-6-high': Object.freeze({
+    displayName: 'Claude Opus 5.6 (High)', maxOutputTokens: 128000, supportsThinking: true, thinkingLevel: 'HIGH',
+    capturedLabels: Object.freeze({ used_claude: 'true', used_claude_conservative: 'true', used_non_gemini_model: 'true' }) }),
+  'claude-sonnet-5-6-low': Object.freeze({
+    displayName: 'Claude Sonnet 5.6 (Low)', maxOutputTokens: 128000, supportsThinking: true, thinkingLevel: 'LOW',
+    capturedLabels: Object.freeze({ used_claude: 'true', used_claude_conservative: 'true', used_non_gemini_model: 'true' }) }),
+  'claude-sonnet-5-6-medium': Object.freeze({
+    displayName: 'Claude Sonnet 5.6 (Medium)', maxOutputTokens: 128000, supportsThinking: true, thinkingLevel: 'MEDIUM',
+    capturedLabels: Object.freeze({ used_claude: 'true', used_claude_conservative: 'true', used_non_gemini_model: 'true' }) }),
+  'claude-sonnet-5-6-high': Object.freeze({
+    displayName: 'Claude Sonnet 5.6 (High)', maxOutputTokens: 128000, supportsThinking: true, thinkingLevel: 'HIGH',
+    capturedLabels: Object.freeze({ used_claude: 'true', used_claude_conservative: 'true', used_non_gemini_model: 'true' }) }),
   'gpt-oss-120b-medium': Object.freeze({ model: 'MODEL_OPENAI_GPT_OSS_120B_MEDIUM',
     maxOutputTokens: 32768, supportsThinking: true, thinkingBudget: 8192 })
 });
@@ -135,9 +163,26 @@ const NO_THINKING_WITH_FORCED_TOOLS = new Set(['claude-sonnet-4-6', 'claude-opus
 // tool-call signatures in both directions. Do not infer compatibility from a
 // broad "gemini-*" prefix, a provider name or an unobserved model alias.
 const SHARED_HISTORY_GROUPS = Object.freeze([
-  Object.freeze(new Set(['gemini-3.8-flash-high', 'gemini-3.8-flash-medium', 'gemini-3.8-flash-low']))
+  Object.freeze(new Set(['gemini-3.8-flash-high', 'gemini-3.8-flash-medium', 'gemini-3.8-flash-low'])),
+  Object.freeze(new Set(['gemini-helium', 'gemini-helium-low', 'gemini-helium-medium', 'gemini-helium-high', 'gemini-helium-xhigh']))
 ]);
-const TOOL_SIGNATURE_MODEL_RE = /^gemini-(?:3(?:[.-]|$)|4-(?:hydrogen|carbon|neon)(?:[.-]|$)|4-argon(?:-(?:low|medium|high))?$)/i;
+const TOOL_SIGNATURE_MODEL_RE = /^gemini-(?:3(?:[.-]|$)|4-(?:hydrogen|carbon|neon)(?:[.-]|$)|4-argon(?:-(?:low|medium|high))?$|helium(?:[.-]|$))/i;
+
+function modelFamily(model) {
+  const id = String(model || '').replace(/^models\//, '').trim().toLowerCase();
+  if (!id) return '';
+  if (/^claude(?:[-_.]|$)/.test(id)) return 'claude';
+  if (/^(?:gemini|argon|helium)(?:[-_.]|$)/.test(id)) return 'gemini';
+  if (/^(?:gpt|o[1-9]|codex)(?:[-_.]|$)/.test(id)) return 'openai';
+  return '';
+}
+
+function sameModelFamily(source, target) {
+  const a = modelFamily(source);
+  const b = modelFamily(target);
+  if (a && b) return a === b;
+  return Boolean(source && target && String(source).trim().toLowerCase() === String(target).trim().toLowerCase());
+}
 
 function compatibleHistoryModels(source, target) {
   if (typeof source !== 'string' || !source.length || typeof target !== 'string' || !target.length) return false;
@@ -168,4 +213,5 @@ function assertGenerationCompatibility(model, generationConfig, toolMode) {
 }
 
 module.exports = { CAPTURED_MODELS, thinkingLevel, modelProfile, resolveModelConfiguration, requestedReasoningLevel,
-  generationProfile, assertGenerationCompatibility, compatibleHistoryModels, requiresToolSignature, hasActiveThinking, ModelCapabilityError };
+  generationProfile, assertGenerationCompatibility, compatibleHistoryModels, modelFamily, sameModelFamily,
+  requiresToolSignature, hasActiveThinking, ModelCapabilityError };

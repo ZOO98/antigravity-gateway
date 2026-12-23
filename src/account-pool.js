@@ -30,10 +30,12 @@ const TOS_RECHECK_INTERVAL_MS = Math.max(60_000, Number(process.env.ANTIGRAVITY_
 const TOS_RECHECK_COOLDOWN_MS = Math.max(60_000, Number(process.env.ANTIGRAVITY_TOS_RECHECK_COOLDOWN_MS) || 6 * 60 * 60_000);
 const KEEPALIVE_INTERVAL_MS = Math.max(60_000, Number(process.env.ANTIGRAVITY_KEEPALIVE_INTERVAL_MS) || 25 * 60_000);
 
+const TOS_RESTRICTION_PATTERN = /tos|terms\s+of\s+service|tos_violation|violation|access_denied|contact\s+(?:google\s+)?support|account\s+(?:has\s+been\s+)?(?:restricted|suspended|disabled|terminated|banned)|account_(?:restricted|disabled|suspended)|permanently_suspended|policy\s+violation|service_disabled|not\s+eligible\s+for/i;
+
 function tierPolicyForModel(model) {
   const id = String(model || '').replace(/^models\//, '').trim().toLowerCase();
   if (!id) return null;
-  if (/^(?:gemini-4-hydrogen|gemini-3\.8-flash)(?:[-.]|$)/.test(id)) return { kind: 'hydrogen', tiers: HYDROGEN_TIERS };
+  if (/^(?:gemini-4-hydrogen|gemini-3\.8-flash|gemini-helium)(?:[-.]|$)/.test(id)) return { kind: 'hydrogen', tiers: HYDROGEN_TIERS };
   if (/^(?:gemini-4-(?:neon|carbon|argon)|claude-)/.test(id)) return { kind: 'premium', tiers: PREMIUM_TIERS };
   return null;
 }
@@ -42,7 +44,7 @@ function isTosHealthEntry(entry) {
   if (!entry || (entry.account?.enabled === false && entry.account?.keepaliveOnly !== true)) return false;
   if (entry.healthState === 'access_denied') return true;
   const text = `${entry.healthReason || ''} ${entry.healthMessage || ''} ${entry.lastError || ''}`;
-  return /tos|terms of service|violation|access_denied/i.test(text);
+  return TOS_RESTRICTION_PATTERN.test(text);
 }
 function quotaReserveError() {
   return new DirectProviderError('对应模型组已进入额度保留区（5h保留10%，周保留5%），请等待额度恢复后重试。', {
@@ -58,7 +60,7 @@ function errorCategory(error) {
   if (isModelCapacityFailure(status, error?.details)) return 'capacity';
   if (status === 429 || /resource.*exhausted|quota|rate.?limit/i.test(source)) return 'quota';
   if (/fetch failed|network|timeout|timed out|econnreset|econnrefused|enotfound|eai_again|socket|tls|dns/i.test(source)) return 'transient';
-  if (status === 401 || status === 403 || (status >= 400 && status < 500 && /direct_refresh_failed/i.test(source)) || /invalid_grant|refresh token|auth.*missing|登录态|unauthenticated|permission.?denied|forbidden|verify\s*your\s*account|account.*verif|security.*challenge|account.*(?:disabled|suspended)/i.test(source)) return 'account';
+  if (status === 401 || status === 403 || (status >= 400 && status < 500 && /direct_refresh_failed/i.test(source)) || /invalid_grant|refresh token|auth.*missing|登录态|unauthenticated|permission.?denied|forbidden|verify\s*your\s*account|account.*verif|security.*challenge/i.test(source) || TOS_RESTRICTION_PATTERN.test(source)) return 'account';
   if (status === 408 || status === 425 || status >= 500) return 'transient';
   return 'request';
 }
@@ -71,6 +73,13 @@ function accountHealth(error) {
       state: 'verification_required',
       reason: 'google_account_verification',
       message: 'Google 要求完成账号安全核验；该账号已暂停路由，请完成核验或重新授权。'
+    };
+  }
+  if (TOS_RESTRICTION_PATTERN.test(source)) {
+    return {
+      state: 'access_denied',
+      reason: 'account_access_denied',
+      message: 'Google 拒绝该账号访问（TOS/风控受限）；该账号已暂停路由，仅在显式推理重检通过后恢复。'
     };
   }
   if (status === 401 || /direct_refresh_failed|invalid_grant|refresh token|auth.*missing|登录态|unauthenticated/i.test(source)) {
@@ -588,6 +597,17 @@ class AccountPool {
   clearAccountIssue(entry, context = {}) {
     if (!this.isCurrentEntry(entry)) return false;
     const previousState = entry.healthState;
+    const source = String(context.source || 'unknown');
+    // TOS ban hardening: normal quota refresh, catalog discovery, keepalive or
+    // cross-model probes must NEVER clear access_denied. Only explicit
+    // recheckAccount (manual or runTosAutoRecheck with real inference probe)
+    // or explicit credential replacement may recover a TOS-marked account.
+    if (previousState === 'access_denied' && source !== 'manual_recheck' && source !== 'credential_replacement') {
+      return false;
+    }
+    if (previousState === 'access_denied' && source === 'manual_recheck' && context.inferenceVerified === false) {
+      return false;
+    }
     this.health.delete(entry.account.id);
     entry.healthState = 'available';
     entry.healthReason = '';
@@ -601,9 +621,10 @@ class AccountPool {
     this.modelCatalogsReady = false;
     this.saveState();
     this.reportDiagnostic('account_health_cleared', entry.account, {
-      trigger: context.source || 'unknown',
+      trigger: source,
       previousState
     });
+    return true;
   }
 
   currentRecheckEntry(entry) {
@@ -650,6 +671,7 @@ class AccountPool {
   // 校验的新版；本地 0008「真实推理重检」只保留 recheckEntry 与 recheckAccount 入口。
   async recheckEntry(entry, signal) {
     const startedAt = this.now();
+    const isTos = isTosHealthEntry(entry);
     this.reportDiagnostic('account_recheck_started', entry.account, {
       state: entry.healthState,
       reason: entry.healthReason,
@@ -664,12 +686,19 @@ class AccountPool {
       const models = await entry.provider.listModels(signal, { force: true });
       this.currentRecheckEntry(entry);
       this.reportDiagnostic('account_recheck_inference_started', entry.account);
-      const { model } = await probeAccountInference(entry.provider, models, signal);
+      const probeResult = await probeAccountInference(entry.provider, models, signal);
+      const inferenceVerified = !probeResult?.skipped;
+      if (isTos && !inferenceVerified) {
+        throw new DirectProviderError('TOS 受限账号缺少可执行真实推理探针的可用模型，保持 access_denied 状态。', {
+          code: 'tos_inference_probe_required', status: 503
+        });
+      }
+      const { model } = probeResult || { model: '' };
       const current = this.currentRecheckEntry(entry);
       current.lastSuccessAt = new Date(this.now()).toISOString();
-      this.clearAccountIssue(current, { source: 'manual_recheck' });
+      this.clearAccountIssue(current, { source: 'manual_recheck', inferenceVerified });
       this.refreshAccountQuota(current, { force: true, summaryOnly: false });
-      this.reportDiagnostic('account_recheck_succeeded', current.account, { durationMs: this.now() - startedAt, model, inferenceVerified: true });
+      this.reportDiagnostic('account_recheck_succeeded', current.account, { durationMs: this.now() - startedAt, model, inferenceVerified });
       return { account: this.status().find((item) => item.id === entry.account.id), recovered: true };
     } catch (error) {
       const current = this.currentRecheckEntry(entry);

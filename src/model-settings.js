@@ -21,6 +21,7 @@ function safeName(name) {
 
 function validStore(raw) {
   if (!object(raw) || raw.version !== 1 || !object(raw.models) || !object(raw.aliases)) return false;
+  if (raw.hideUnlistedOfficialModels !== undefined && typeof raw.hideUnlistedOfficialModels !== 'boolean') return false;
   for (const [id, model] of Object.entries(raw.models)) {
     if (!safeName(id) || !object(model)) return false;
     if (model.enabled !== undefined && typeof model.enabled !== 'boolean') return false;
@@ -67,6 +68,34 @@ class ModelSettings {
     return this.state.models[id]?.enabled === false;
   }
 
+  hideUnlistedOfficialModels(env = process.env) {
+    if (typeof this.state.hideUnlistedOfficialModels === 'boolean') {
+      return this.state.hideUnlistedOfficialModels;
+    }
+    const raw = String(env?.ANTIGRAVITY_HIDE_UNLISTED_OFFICIAL_MODELS ?? '').trim().toLowerCase();
+    return raw === '1' || raw === 'true';
+  }
+
+  updateGlobalSettings(patch = {}) {
+    if (!object(patch)) throw invalid('模型全局设置必须为 JSON 对象。');
+    const rawValue = patch.hideUnlistedOfficialModels !== undefined
+      ? patch.hideUnlistedOfficialModels
+      : patch.hide_unlisted_official_models;
+    if (rawValue === undefined) {
+      return { hide_unlisted_official_models: this.hideUnlistedOfficialModels() };
+    }
+    if (rawValue !== null && typeof rawValue !== 'boolean') {
+      throw invalid('hide_unlisted_official_models 必须是布尔值。');
+    }
+    const previous = this.state;
+    const next = { ...this.state };
+    if (rawValue === null) delete next.hideUnlistedOfficialModels;
+    else next.hideUnlistedOfficialModels = rawValue;
+    this.state = next;
+    try { this.save(); } catch (error) { this.state = previous; throw error; }
+    return { hide_unlisted_official_models: this.hideUnlistedOfficialModels() };
+  }
+
   update(id, patch = {}) {
     const modelId = String(id || '').trim();
     if (!safeName(modelId)) throw invalid('模型 ID 无效。');
@@ -110,7 +139,12 @@ class ModelSettings {
       }
     }
     const previous = this.state;
-    this.state = { version: 1, models: nextModels, aliases: nextAliases };
+    this.state = {
+      version: 1,
+      ...(typeof this.state.hideUnlistedOfficialModels === 'boolean' ? { hideUnlistedOfficialModels: this.state.hideUnlistedOfficialModels } : {}),
+      models: nextModels,
+      aliases: nextAliases
+    };
     try { this.save(); } catch (error) { this.state = previous; throw error; }
     return { id: modelId, ...current };
   }

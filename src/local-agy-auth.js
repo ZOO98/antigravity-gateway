@@ -5,6 +5,15 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
+const {
+  configuredUnifiedCredentials,
+  configuredUnifiedClientId,
+  AICODE_SCOPE,
+  OAUTH_CLIENT_CONSUMER,
+  OAUTH_CLIENT_UNIFIED,
+  isUnifiedOAuthAccount,
+  normalizeOAuthClient
+} = require('./oauth-clients');
 
 const TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
 const KEYCHAIN_PREFIX = 'go-keyring-base64:';
@@ -49,12 +58,22 @@ function normalizeRecord(raw, sourcePath) {
   const accessToken = firstString(token.access_token, token.accessToken);
   const refreshToken = firstString(token.refresh_token, token.refreshToken);
   if (!accessToken && !refreshToken) return null;
+  const meta = {
+    oauthClient: raw.oauthClient ?? raw.oauth_client ?? token.oauthClient ?? token.oauth_client,
+    unified: raw.unified === true || token.unified === true,
+    clientId: firstString(raw.clientId, raw.client_id, token.clientId, token.client_id)
+  };
+  const oauthClient = isUnifiedOAuthAccount(meta)
+    ? OAUTH_CLIENT_UNIFIED
+    : (normalizeOAuthClient(meta.oauthClient) || OAUTH_CLIENT_CONSUMER);
   return {
     accessToken,
     refreshToken,
     expiry: expiryDate(token.expiry ?? token.expiry_date ?? token.expires_at ?? token.expiresAt ?? raw.expiry_date),
     projectId: firstString(raw.project_id, raw.projectId, token.project_id, token.projectId),
     authMethod: firstString(raw.auth_method, raw.authMethod) || 'consumer',
+    ...(oauthClient === OAUTH_CLIENT_UNIFIED ? { oauthClient } : {}),
+    ...(meta.clientId ? { clientId: meta.clientId } : {}),
     sourcePath
   };
 }
@@ -327,16 +346,34 @@ class LocalAgyAuthProvider {
     return this.last;
   }
 
-  async refresh(signal, refreshToken) {
+  refreshCandidates(oauthClient = '') {
+    const unifiedId = configuredUnifiedClientId();
+    const unifiedCreds = configuredUnifiedCredentials();
+    const unified = isUnifiedOAuthAccount({ oauthClient: oauthClient || this.last?.oauthClient, clientId: this.last?.clientId });
+    if (this.clientCredentials.length) {
+      if (!unified || !unifiedId) return this.clientCredentials;
+      const matching = this.clientCredentials.filter((item) => item.clientId === unifiedId);
+      if (matching.length) return matching;
+      return this.clientCredentials;
+    }
+    const discovered = discoverClientCredentials({ homeDir: this.homeDir, platform: this.platform, agyPath: this.agyPath });
+    if (unified && unifiedCreds) {
+      const rest = discovered.filter((item) => item.clientId !== unifiedCreds.clientId || item.clientSecret !== unifiedCreds.clientSecret);
+      return [{ clientId: unifiedCreds.clientId, clientSecret: unifiedCreds.clientSecret }, ...rest];
+    }
+    return discovered;
+  }
+
+  async refresh(signal, refreshToken, { scope = '', oauthClient = '', updateLast = true } = {}) {
     if (!refreshToken) throw new LocalAgyAuthError('本地 agy 登录态缺少 refresh token。', { code: 'local_agy_refresh_missing' });
-    const candidates = this.clientCredentials.length
-      ? this.clientCredentials
-      : discoverClientCredentials({ homeDir: this.homeDir, platform: this.platform, agyPath: this.agyPath });
+    const candidates = this.refreshCandidates(oauthClient);
     if (!candidates.length) throw new LocalAgyAuthError('无法从本地 agy 安装中发现 OAuth 客户端配置。', { code: 'local_agy_client_credentials_missing' });
     let lastStatus = 401;
     let lastDetails = '';
     for (const candidate of candidates) {
-      const form = new URLSearchParams({ client_id: candidate.clientId, client_secret: candidate.clientSecret, grant_type: 'refresh_token', refresh_token: refreshToken });
+      const params = { client_id: candidate.clientId, client_secret: candidate.clientSecret, grant_type: 'refresh_token', refresh_token: refreshToken };
+      if (String(scope || '').trim()) params.scope = String(scope).trim();
+      const form = new URLSearchParams(params);
       form.sort();
       let response;
       try {
@@ -352,10 +389,20 @@ class LocalAgyAuthProvider {
       const accessToken = firstString(body.access_token, body.accessToken);
       if (response.ok && accessToken) {
         const previous = this.last || this.load() || {};
-        this.last = { ...previous, accessToken, refreshToken: firstString(body.refresh_token, refreshToken), expiry: body.expires_in ? new Date(Date.now() + Number(body.expires_in) * 1000) : null };
+        const unifiedId = configuredUnifiedClientId();
+        const nextRecord = {
+          ...previous,
+          accessToken,
+          refreshToken: firstString(body.refresh_token, refreshToken),
+          expiry: body.expires_in ? new Date(Date.now() + Number(body.expires_in) * 1000) : null,
+          ...(unifiedId && candidate.clientId === unifiedId ? { oauthClient: OAUTH_CLIENT_UNIFIED } : {})
+        };
+        if (updateLast) {
+          this.last = nextRecord;
+        }
         // Do not write the refreshed plaintext token back. agy remains the owner
         // of its credential store; this process keeps the refreshed value in memory.
-        return this.last;
+        return nextRecord;
       }
       if (response.status >= 500) break;
     }
@@ -364,6 +411,11 @@ class LocalAgyAuthProvider {
       status: lastStatus,
       details: lastDetails
     });
+  }
+
+  async refreshAICodeToken(signal, refreshToken = '', { oauthClient = '' } = {}) {
+    const token = refreshToken || this.last?.refreshToken || this.load()?.refreshToken || '';
+    return this.refresh(signal, token, { scope: AICODE_SCOPE, oauthClient, updateLast: false });
   }
 
   async get(signal, { forceRefresh = false } = {}) {

@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { AccountStoragePermissions } = require('./account-storage-permissions');
+const { isUnifiedOAuthAccount, normalizeOAuthClient, OAUTH_CLIENT_CONSUMER, OAUTH_CLIENT_UNIFIED } = require('./oauth-clients');
 const sourceName = Symbol('sourceName');
 
 function firstString(...values) {
@@ -33,7 +34,7 @@ function accountGrantGeneration(account = {}) {
 
 function credentialFingerprint(account = {}) {
   return JSON.stringify(['subjectId', 'email', 'accessToken', 'refreshToken', 'clientId',
-    'clientSecret', 'projectId', 'authMethod'].map(key => account[key] || ''));
+    'clientSecret', 'projectId', 'authMethod', 'oauthClient'].map(key => account[key] || ''));
 }
 
 const ADMIN_TIERS = new Set(['', 'ultra20x', 'ultra5x', 'paidPro', 'trialPro', 'free']);
@@ -50,6 +51,10 @@ function normalizeAccount(raw) {
   const expiry = expirySource ? new Date(expirySource) : null;
   const expiresAt = expiry && !Number.isNaN(expiry.valueOf()) ? expiry.toISOString() : '';
   const now = new Date().toISOString();
+  const unified = isUnifiedOAuthAccount(raw);
+  const oauthClient = unified
+    ? OAUTH_CLIENT_UNIFIED
+    : (normalizeOAuthClient(raw.oauthClient ?? raw.oauth_client) || OAUTH_CLIENT_CONSUMER);
   return {
     id: accountId(raw),
     ...(raw.bindingRevision ? { bindingRevision: String(raw.bindingRevision) } : {}),
@@ -64,6 +69,7 @@ function normalizeAccount(raw) {
     projectId: firstString(raw.projectId, raw.project_id),
     clientId: firstString(raw.clientId, raw.client_id),
     clientSecret: firstString(raw.clientSecret, raw.client_secret),
+    oauthClient,
     authMethod: firstString(raw.authMethod, raw.auth_method) || 'consumer',
     source: firstString(raw.source),
     enabled: raw.enabled !== false,
@@ -236,7 +242,7 @@ class AccountStore {
     const current = this.list().find(account => account.id === expected.id);
     if (!current || accountGrantGeneration(current) !== generation) return null;
     const tokens = {};
-    for (const key of ['accessToken', 'refreshToken', 'expiresAt', 'projectId', 'authMethod']) {
+    for (const key of ['accessToken', 'refreshToken', 'expiresAt', 'projectId', 'authMethod', 'oauthClient']) {
       if (Object.hasOwn(updates, key)) tokens[key] = updates[key];
     }
     // No await between compare and atomic replace: concurrent operations in the

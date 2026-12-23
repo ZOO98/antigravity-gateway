@@ -91,26 +91,26 @@ test('successful catalog/plan refresh does not renew stale Gemini summary data',
   let failSummary = false;
   const { manager, advance } = fixture(t, { fetch: async (url) => {
     if (url.endsWith(':retrieveUserQuotaSummary')) return new Response(JSON.stringify(failSummary ? { error: 'temporary failure' } : usageBody), { status: failSummary ? 503 : 200 });
-    return new Response(JSON.stringify({ models: { 'gemini-test': { quotaInfo: { remainingFraction: 0.8 } } } }), { status: 200 });
+    return new Response(JSON.stringify({ models: { 'custom-test': { quotaInfo: { remainingFraction: 0.8 } } } }), { status: 200 });
   } });
   await manager.refresh();
   const originalTime = manager.peek('0').groupsObservedAt;
   const originalExpiry = manager.peek('0').groupsExpiresAt;
-  advance(31 * 60_000);
+  advance(121 * 60_000);
   failSummary = true;
   await manager.refresh();
   assert.equal(manager.peek('0').groupsObservedAt, originalTime);
   assert.equal(manager.peek('0').groupsExpiresAt, originalExpiry);
   assert.equal(manager.peek('0').stale, true);
   assert.equal(manager.getSchedulingSnapshot('0'), null);
-  assert.equal(manager.get('0', 'gemini-test').remainingFraction, 0.8);
+  assert.equal(manager.get('0', 'custom-test').remainingFraction, 0.8);
 });
 
 test('summary refresh does not renew old model availability and a scheduling expiry uses unknown data', async (t) => {
   const { manager, advance } = fixture(t);
   await manager.refresh();
   const modelsExpiry = manager.peek('0').modelsExpiresAt;
-  advance(31 * 60_000);
+  advance(121 * 60_000);
   assert.equal(manager.getSchedulingSnapshot('0'), null);
   await manager.refreshAccount('0');
   assert.ok(manager.getSchedulingSnapshot('0'));

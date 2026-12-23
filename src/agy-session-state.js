@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { FileLease, acquireFileLease, cleanupPendingLeases } = require('./agy-file-lease');
-const { compatibleHistoryModels } = require('./agy-request-profile');
+const { compatibleHistoryModels, modelFamily, sameModelFamily } = require('./antigravity-model-config');
 const { streamErrorContent, isStreamError, validStreamContents, capturedCancellationPair } = require('./agy-stream-recovery');
 const { CLAUDE_COMPACTION_PROFILE } = require('./agy-client-compaction');
 const { clientToolResultSource, createToolReceiptTransform, restoreToolReceipt } = require('./agy-tool-results');
@@ -18,6 +18,65 @@ const MAX_TIMELINE_ANCHORS = 2048;
 const MAX_TIMELINE_ANCHOR_BYTES = 512 * 1024;
 const locks = new Map();
 const hash = value => crypto.createHash('sha256').update(String(value)).digest('hex');
+
+function sanitizeClaudeToolId(name) {
+  return String(name || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_');
+}
+
+function isLegacyClaudeFallbackToolId(currentId, toolName) {
+  const id = String(currentId || '').trim();
+  const prefix = sanitizeClaudeToolId(toolName);
+  return Boolean(id && prefix && id.startsWith(`${prefix}-`));
+}
+
+// Reject stale Claude tool replay identity (CLIProxyAPI PR #9131):
+// A retry with a distinct non-empty tool call ID (not matching nativeId and
+// not a legacy `<tool>-<suffix>` fallback ID) must NEVER be rewritten to a
+// stale previous native ID or inherit a stale thoughtSignature.
+function canRestoreToolCallReplayIdentity({ currentId, nativeId, legacyToolName = '' } = {}) {
+  const current = String(currentId || '').trim();
+  const native = String(nativeId || '').trim();
+  if (!native) return false;
+  if (current === native) return true;
+  if (!current) return true;
+  if (legacyToolName && isLegacyClaudeFallbackToolId(current, legacyToolName)) return true;
+  return false;
+}
+
+function applyToolCallReplayItem(contents, contentIndex, partIndex, item, { legacyToolName = '', allowSignature = true } = {}) {
+  const content = contents?.[contentIndex];
+  const part = content?.parts?.[partIndex];
+  if (!part?.functionCall || !item || typeof item !== 'object') return { contents, changed: false };
+  const currentId = String(part.functionCall.id || '').trim();
+  const nativeId = String(item.call_id || item.callId || item.id || '').trim();
+  const nativeName = String(item.name || '').trim();
+  if (!canRestoreToolCallReplayIdentity({ currentId, nativeId, legacyToolName })) {
+    return { contents, changed: false };
+  }
+  const cloned = structuredClone(contents);
+  const targetPart = cloned[contentIndex].parts[partIndex];
+  let changed = false;
+  if (nativeId && targetPart.functionCall.id !== nativeId) {
+    targetPart.functionCall.id = nativeId;
+    changed = true;
+    // Update matching functionResponse IDs when a legacy/missing ID was restored.
+    if (currentId) {
+      for (const entry of cloned) {
+        for (const candidate of entry.parts || []) {
+          if (candidate.functionResponse?.id === currentId && (!nativeName || candidate.functionResponse.name === nativeName || candidate.functionResponse.name === legacyToolName)) {
+            candidate.functionResponse.id = nativeId;
+          }
+        }
+      }
+    }
+  }
+  const signature = String(item.thoughtSignature || '').trim();
+  if (allowSignature && signature && signature !== 'skip_thought_signature_validator' && !targetPart.thoughtSignature) {
+    targetPart.thoughtSignature = signature;
+    changed = true;
+  }
+  return { contents: changed ? cloned : contents, changed };
+}
 
 function canonical(value) {
   if (Array.isArray(value)) return value.map(canonical);
@@ -143,17 +202,24 @@ function preserveProvidedSignatures(restored, submitted) {
     const id = part.functionCall.id;
     if (!valid(part.thoughtSignature) || source.filter(p => p.functionCall.id === id).length !== 1) continue;
     const matches = targets.filter(p => p.functionCall.id === id);
-    if (matches.length === 1 && !valid(matches[0].thoughtSignature)) matches[0].thoughtSignature = part.thoughtSignature;
+    if (matches.length === 1 && !valid(matches[0].thoughtSignature)
+      && canRestoreToolCallReplayIdentity({ currentId: id, nativeId: matches[0].functionCall.id })) {
+      matches[0].thoughtSignature = part.thoughtSignature;
+    }
   }
   return restored;
 }
 
-function restoreHistory(state, contents, model, { verifiedToolSteps } = {}) {
+function restoreHistory(state, contents, model, { verifiedToolSteps, crossFamilySteps } = {}) {
   let prefix = hash('agy-history-v1');
   return contents.map((content, index) => {
     const key = historyKey(prefix, content);
     prefix = key;
     const entry = state.responses[key];
+    if (content.role === 'model' && entry?.model && modelFamily(entry.model) && modelFamily(model)
+      && !sameModelFamily(entry.model, model)) {
+      crossFamilySteps?.add(index);
+    }
     if (content.role === 'model' && compatibleHistoryModels(entry?.model, model) && Array.isArray(entry.content?.parts)
         && contentFingerprint(entry.content) === contentFingerprint(content)) {
       if (entry.content.parts.some(part => part.functionCall)) verifiedToolSteps?.add(index);
@@ -510,4 +576,5 @@ class AgySessionStore {
 
 module.exports = { AgySessionStore, canonical, contentFingerprint, historyPrefix, historyKeyFromFingerprint,
   rememberTimelineEntries, recordResponse, restoreHistory, newState, HASH,
+  sanitizeClaudeToolId, isLegacyClaudeFallbackToolId, canRestoreToolCallReplayIdentity, applyToolCallReplayItem,
   restoreClientProjections, recordClientProjection, recordStreamProjection, recordStreamRecovery, clearStreamRecovery, recordToolStreamError };

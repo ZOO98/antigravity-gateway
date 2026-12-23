@@ -771,6 +771,17 @@ function pendingResponseToolCalls(previous, messages, receipts) {
   return [...pending];
 }
 
+function hasMatchingPrecedingToolCall(messages, callId) {
+  const id = String(callId || '').trim();
+  if (!id) return false;
+  return messages.some((message) => message?.role === 'assistant'
+    && (message.parts || []).some((part) => part?.type === 'tool_call' && String(part.id || '') === id));
+}
+
+function isCodexDelegationOutput(output) {
+  return /^\s*<codex_delegation\b[\s\S]*<\/codex_delegation>\s*$/i.test(String(output || ''));
+}
+
 function* normalizeResponsesSteps(payload, previousTranscript, compiler = compileSchema) {
   const parallel = parallelToolOptions(payload.parallel_tool_calls);
   if (payload.instructions != null && typeof payload.instructions !== 'string') {
@@ -848,12 +859,23 @@ function* normalizeResponsesSteps(payload, previousTranscript, compiler = compil
       });
     }
     else if (item?.type === 'function_call_output' || item?.type === 'custom_tool_call_output' || item?.type === 'computer_call_output') {
-      const part = toolOutputPart(item, 'responses', responseReceipts);
-      messages.push({
-        role: 'user',
-        text: `[CLIENT_TOOL_RESULT id=${item.call_id || ''}]\n${part.content}`,
-        parts: [part]
-      });
+      const output = toolResultContent(item.output, 'responses');
+      if (item?.type === 'function_call_output' && !hasMatchingPrecedingToolCall(messages, item.call_id) && isCodexDelegationOutput(output)) {
+        const nested = internalPartsFromContent(item.output, 'responses', { toolReceipt: true });
+        const mediaParts = nested.filter((part) => part.type === 'media');
+        messages.push({
+          role: 'user',
+          text: output,
+          parts: [...(output ? [{ type: 'text', text: output }] : []), ...mediaParts]
+        });
+      } else {
+        const part = toolOutputPart(item, 'responses', responseReceipts);
+        messages.push({
+          role: 'user',
+          text: `[CLIENT_TOOL_RESULT id=${item.call_id || ''}]\n${part.content}`,
+          parts: [part]
+        });
+      }
     } else if (item?.type === 'function_call' || item?.type === 'custom_tool_call') {
       const id = item.call_id || item.id || '';
       const name = responseToolKey(item.name, item.namespace);

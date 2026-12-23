@@ -8,6 +8,15 @@ const os = require('node:os');
 const path = require('node:path');
 const { errorDetails } = require('./diagnostic-log');
 const { LocalAgyAuthProvider, LocalAgyAuthError, discoverClientCredentials } = require('./local-agy-auth');
+const {
+  configuredUnifiedCredentials,
+  configuredUnifiedClientId,
+  AICODE_SCOPE,
+  OAUTH_CLIENT_UNIFIED,
+  isUnifiedOAuthAccount,
+  accountTrackFor,
+  applyAccountTrackHeader
+} = require('./oauth-clients');
 const { nativeCloudCodeFetch } = require('./agy-native-transport');
 const { AgySessionStore, newState, contentFingerprint, restoreClientProjections, recordClientProjection,
   recordStreamProjection, recordStreamRecovery, clearStreamRecovery, recordToolStreamError } = require('./agy-session-state');
@@ -17,7 +26,7 @@ const { isStreamError } = require('./agy-stream-recovery');
 const { CLAUDE_COMPACTION_PROFILE } = require('./agy-client-compaction');
 const { AgyImageStore, registerImagePart } = require('./agy-image-references');
 const { agentEnvelope, generationProfile, cliUserAgent } = require('./agy-request-profile');
-const { assertGenerationCompatibility, requiresToolSignature, hasActiveThinking } = require('./antigravity-model-config');
+const { assertGenerationCompatibility, requiresToolSignature, hasActiveThinking, modelFamily, sameModelFamily } = require('./antigravity-model-config');
 const { CAPTURED_IMAGE_MODEL, DEFAULT_IMAGE_MODEL, IMAGE_ASPECT_RATIOS, imageModelName, assertImageModel } = require('./image-model-config');
 const { validateSearchParameters, searchRequest, parseSearchResponse } = require('./antigravity-server-search');
 const { sanitizeClientIdentity } = require('./client-identity');
@@ -216,6 +225,110 @@ function normalizedMessageParts(message) {
   return message?.text ? [{ type: 'text', text: String(message.text) }] : [];
 }
 
+function isModelContent(content) {
+  return content?.role === 'model' || content?.role === 'assistant';
+}
+
+function contentHasPart(content, key) {
+  return Array.isArray(content?.parts) && content.parts.some(part => part && Object.hasOwn(part, key) && part[key] != null);
+}
+
+function isPlainCommentaryPart(part) {
+  return Boolean(part
+    && typeof part.text === 'string'
+    && !part.thought
+    && !part.functionCall
+    && !part.functionResponse
+    && !part.inlineData
+    && !part.inline_data
+    && !part.fileData);
+}
+
+function isPlainCommentaryTurn(content) {
+  return isModelContent(content)
+    && Array.isArray(content.parts)
+    && content.parts.length > 0
+    && content.parts.every(isPlainCommentaryPart);
+}
+
+// Fold plain-text assistant commentary wedged between functionCall and
+// functionResponse back before the first functionCall (Antigravity-Manager
+// PR #3866/#3867). Applies to both Claude (prevents assistant prefill 400)
+// and Gemini (prevents thoughtSignature flicker & prefix cache invalidation).
+function foldCommentaryBetweenCallAndResponse(contents) {
+  if (!Array.isArray(contents) || contents.length < 2) return 0;
+  let folded = 0;
+  let i = 0;
+  while (i < contents.length) {
+    if (!(isModelContent(contents[i]) && contentHasPart(contents[i], 'functionCall'))) {
+      i += 1;
+      continue;
+    }
+    let j = i + 1;
+    while (j < contents.length && isPlainCommentaryTurn(contents[j])) {
+      j += 1;
+    }
+    const wedged = j - i - 1;
+    if (wedged > 0 && j < contents.length && contentHasPart(contents[j], 'functionResponse')) {
+      const moved = contents.splice(i + 1, wedged).flatMap(turn => Array.isArray(turn.parts) ? turn.parts : []);
+      const parts = contents[i].parts;
+      const insertAt = parts.findIndex(part => part?.functionCall);
+      parts.splice(insertAt >= 0 ? insertAt : parts.length, 0, ...moved);
+      folded += wedged;
+    }
+    // Also fold plain commentary appended after functionCall within the same
+    // model turn when immediately followed by functionResponse (e.g. merged
+    // Responses items).
+    const next = contents[i + 1];
+    if (next && contentHasPart(next, 'functionResponse')) {
+      const parts = contents[i].parts;
+      let lastCallIndex = -1;
+      for (let k = parts.length - 1; k >= 0; k -= 1) {
+        if (parts[k]?.functionCall) { lastCallIndex = k; break; }
+      }
+      if (lastCallIndex >= 0 && lastCallIndex < parts.length - 1) {
+        const trailing = parts.slice(lastCallIndex + 1);
+        if (trailing.length && trailing.every(isPlainCommentaryPart)) {
+          parts.splice(lastCallIndex + 1, trailing.length);
+          const firstCallIndex = parts.findIndex(part => part?.functionCall);
+          parts.splice(firstCallIndex >= 0 ? firstCallIndex : 0, 0, ...trailing);
+          folded += 1;
+        }
+      }
+    }
+    i += 1;
+  }
+  return folded;
+}
+
+// Strip incompatible thoughtSignature values when switching model families
+// (e.g. Claude <-> Gemini) or when targeting Claude with Gemini signatures.
+function stripCrossFamilyThoughtSignatures(contents, targetModel, { previousModel = '', verifiedToolSteps = null, crossFamilySteps = null } = {}) {
+  if (!Array.isArray(contents) || !contents.length) return contents;
+  const targetFam = modelFamily(targetModel);
+  const prevFam = modelFamily(previousModel);
+  const familySwitched = Boolean(prevFam && targetFam && prevFam !== targetFam);
+  for (let index = 0; index < contents.length; index += 1) {
+    const content = contents[index];
+    if (!Array.isArray(content?.parts)) continue;
+    const isVerified = Boolean(verifiedToolSteps?.has?.(index));
+    const isCrossFamilyStep = Boolean(crossFamilySteps?.has?.(index));
+    for (const part of content.parts) {
+      if (!part || !part.thoughtSignature) continue;
+      if (isVerified && !isCrossFamilyStep) continue;
+      const sig = String(part.thoughtSignature);
+      const sourceModel = String(part.thoughtSignatureSourceModel || '');
+      const sourceMismatch = Boolean(sourceModel && targetFam && !sameModelFamily(sourceModel, targetModel));
+      const dropForSwitch = familySwitched || isCrossFamilyStep || sourceMismatch;
+      const dropForClaude = targetFam === 'claude' && (sig === THOUGHT_SIGNATURE_SENTINEL || dropForSwitch);
+      if (dropForClaude || dropForSwitch) {
+        delete part.thoughtSignature;
+      }
+    }
+  }
+  return contents;
+}
+
 function ensureToolSignatures(contents, model) {
   if (!requiresToolSignature(model)) return contents;
   for (const content of contents) {
@@ -315,6 +428,7 @@ function contentsFromNormalized(normalized, thoughtSignatures = null, model = ''
         - (callOrder.get(b.functionResponse.id) ?? Number.MAX_SAFE_INTEGER));
     }
   }
+  foldCommentaryBetweenCallAndResponse(contents);
   return contents;
 }
 
@@ -389,6 +503,11 @@ function* buildDirectRequestSteps(normalized, model, projectId, sessionId, repai
   const state = native.state || newState('', '');
   native.context = yield prepareContext(state, request.contents, model, { metadata: native.modelInfo, now: native.now, checkpoint: native.checkpoint, compactionProfile: native.compactionProfile, clientProfile: native.clientProfile, imageStore: native.imageStore,
     restoreStreamRecovery: native.restoreStreamRecovery, toolAdapter: native.toolAdapter });
+  stripCrossFamilyThoughtSignatures(native.context.contents, model, {
+    previousModel: native.previousModel || native.context.previousModel || normalized.previousModel || '',
+    verifiedToolSteps: native.context.verifiedToolSteps,
+    crossFamilySteps: native.context.crossFamilySteps
+  });
   request.contents = ensureToolSignatures(native.context.contents, model);
   native.context.contents = request.contents;
   // Envelope the final client instructions after native context/signature
@@ -562,7 +681,7 @@ function envModels() {
 }
 
 class DirectAntigravityProvider {
-  constructor({ fetchImpl = nativeCloudCodeFetch, authFile = authFilePath(), localAuth = new LocalAgyAuthProvider({ fetchImpl }), baseUrl = process.env.ANTIGRAVITY_DIRECT_BASE_URL || '', accessToken = process.env.ANTIGRAVITY_ACCESS_TOKEN, refreshToken = process.env.ANTIGRAVITY_REFRESH_TOKEN, projectId = process.env.ANTIGRAVITY_PROJECT_ID, userAgent = process.env.ANTIGRAVITY_DIRECT_USER_AGENT || DEFAULT_USER_AGENT, models = envModels(), maxRetries = DEFAULT_MAX_RETRIES, retryBaseMs = DEFAULT_RETRY_BASE_MS, retryPolicy = process.env.ANTIGRAVITY_DIRECT_RETRY_POLICY || '', diagnosticReporter, sessionStore, directoryGuard = null } = {}) {
+  constructor({ fetchImpl = nativeCloudCodeFetch, authFile = authFilePath(), localAuth = new LocalAgyAuthProvider({ fetchImpl }), baseUrl = process.env.ANTIGRAVITY_DIRECT_BASE_URL || '', accessToken = process.env.ANTIGRAVITY_ACCESS_TOKEN, refreshToken = process.env.ANTIGRAVITY_REFRESH_TOKEN, projectId = process.env.ANTIGRAVITY_PROJECT_ID, oauthClient = '', userAgent = process.env.ANTIGRAVITY_DIRECT_USER_AGENT || DEFAULT_USER_AGENT, models = envModels(), maxRetries = DEFAULT_MAX_RETRIES, retryBaseMs = DEFAULT_RETRY_BASE_MS, retryPolicy = process.env.ANTIGRAVITY_DIRECT_RETRY_POLICY || '', diagnosticReporter, sessionStore, directoryGuard = null } = {}) {
     this.fetchImpl = fetchImpl;
     this.authFile = authFile;
     this.localAuth = localAuth;
@@ -570,6 +689,7 @@ class DirectAntigravityProvider {
     this.accessToken = String(accessToken || '').trim();
     this.refreshToken = String(refreshToken || '').trim();
     this.projectId = String(projectId || '').trim();
+    this.oauthClientOverride = String(oauthClient || '').trim();
     this.userAgent = userAgent;
     this.modelList = models;
     this.maxRetries = Math.max(0, Number(maxRetries) || 0);
@@ -614,21 +734,60 @@ class DirectAntigravityProvider {
       this.authLoaded = true;
     }
     const local = this.localAuth?.load?.() || {};
+    const account = this.localAuth?.account || {};
     const accessToken = firstString(local.accessToken, this.accessToken, this.fileAuth.access_token);
     const refreshToken = firstString(local.refreshToken, this.refreshToken, this.fileAuth.refresh_token);
     const projectId = firstString(local.projectId, this.projectId, this.fileAuth.project_id, this.fileAuth.projectId, this.fileAuth.cloudaicompanionProject);
-    return { accessToken, refreshToken, projectId, expiry: local.expiry || tokenExpiry(this.fileAuth), authMethod: local.authMethod || 'consumer', sourcePath: local.sourcePath || '' };
+    const unifiedMeta = {
+      oauthClient: firstString(this.oauthClientOverride, local.oauthClient, account.oauthClient, this.fileAuth.oauthClient, this.fileAuth.oauth_client),
+      unified: local.unified === true || account.unified === true || this.fileAuth.unified === true,
+      clientId: firstString(local.clientId, account.clientId, this.fileAuth.clientId, this.fileAuth.client_id)
+    };
+    const oauthClient = isUnifiedOAuthAccount(unifiedMeta) ? OAUTH_CLIENT_UNIFIED : (unifiedMeta.oauthClient || 'consumer');
+    return { accessToken, refreshToken, projectId, oauthClient, clientId: unifiedMeta.clientId, expiry: local.expiry || tokenExpiry(this.fileAuth), authMethod: local.authMethod || 'consumer', sourcePath: local.sourcePath || '' };
   }
 
-  async refreshAccessToken(signal, refreshToken) {
+  accountTrack() {
+    const auth = this.loadAuth();
+    return accountTrackFor(auth);
+  }
+
+  cloudCodeHeaders(token, extra = {}, url = '') {
+    const headers = {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+      'user-agent': this.userAgent,
+      ...extra
+    };
+    return applyAccountTrackHeader(headers, this.accountTrack(), url);
+  }
+
+  async refreshAccessToken(signal, refreshToken, { scope = '', updateTokens = true } = {}) {
     if (!refreshToken) throw new DirectProviderError('缺少 Antigravity refresh token。', { code: 'direct_refresh_token_missing', status: 401 });
-    const candidates = this.localAuth?.clientCredentials?.length
+    const auth = this.loadAuth();
+    const isUnified = isUnifiedOAuthAccount(auth);
+    let candidates = this.localAuth?.clientCredentials?.length
       ? this.localAuth.clientCredentials
       : discoverClientCredentials();
+    if (isUnified) {
+      const unifiedId = configuredUnifiedClientId();
+      const unifiedCreds = configuredUnifiedCredentials();
+      const hasUnified = unifiedId && candidates.some((item) => item.clientId === unifiedId);
+      if (hasUnified) {
+        candidates = [
+          ...candidates.filter((item) => item.clientId === unifiedId),
+          ...candidates.filter((item) => item.clientId !== unifiedId)
+        ];
+      } else if (unifiedCreds) {
+        candidates = [{ clientId: unifiedCreds.clientId, clientSecret: unifiedCreds.clientSecret }, ...candidates];
+      }
+    }
     if (!candidates.length) throw new DirectProviderError('无法从本地 agy 安装中发现 OAuth 客户端配置。', { code: 'direct_client_credentials_missing', status: 401 });
     let lastStatus = 401;
     for (const candidate of candidates) {
-      const form = new URLSearchParams({ client_id: candidate.clientId, client_secret: candidate.clientSecret, grant_type: 'refresh_token', refresh_token: refreshToken });
+      const params = { client_id: candidate.clientId, client_secret: candidate.clientSecret, grant_type: 'refresh_token', refresh_token: refreshToken };
+      if (String(scope || '').trim()) params.scope = String(scope).trim();
+      const form = new URLSearchParams(params);
       let response;
       try {
         response = await this.fetchImpl(TOKEN_ENDPOINT, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: form, signal });
@@ -641,13 +800,24 @@ class DirectAntigravityProvider {
       try { body = JSON.parse(text || '{}'); } catch { /* try the next embedded client */ }
       const accessToken = String(body.access_token || body.accessToken || '').trim();
       if (response.ok && accessToken) {
-        this.accessToken = accessToken;
-        this.refreshToken = String(body.refresh_token || refreshToken).trim();
-        return this.accessToken;
+        if (updateTokens) {
+          this.accessToken = accessToken;
+          this.refreshToken = String(body.refresh_token || refreshToken).trim();
+        }
+        return accessToken;
       }
       if (response.status >= 500) break;
     }
     throw new DirectProviderError('Antigravity OAuth token 刷新失败。', { code: 'direct_refresh_failed', status: lastStatus });
+  }
+
+  async exchangeAICodeToken(signal) {
+    if (this.localAuth?.isConfigured?.() && typeof this.localAuth.refreshAICodeToken === 'function') {
+      const record = await this.localAuth.refreshAICodeToken(signal);
+      return record.accessToken;
+    }
+    const auth = this.loadAuth();
+    return this.refreshAccessToken(signal, auth.refreshToken, { scope: AICODE_SCOPE, updateTokens: false });
   }
 
   async access(signal, forceRefresh = false) {
@@ -681,8 +851,9 @@ class DirectAntigravityProvider {
     let text = '';
     for (const base of this.baseUrls()) {
       try {
-        response = await this.fetchImpl(`${base}${LOAD_CODE_ASSIST_PATH}`, {
-          method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'user-agent': this.userAgent },
+        const targetUrl = `${base}${LOAD_CODE_ASSIST_PATH}`;
+        response = await this.fetchImpl(targetUrl, {
+          method: 'POST', headers: this.cloudCodeHeaders(token, {}, targetUrl),
           body: JSON.stringify({ metadata: { ideType: 'ANTIGRAVITY' } }), signal
         });
         text = await readBody(response);
@@ -732,9 +903,10 @@ class DirectAntigravityProvider {
         const requestStartedAt = Date.now();
         this.reportDiagnostic('auth_probe_request_started', { upstreamIndex: baseIndex + 1, refreshAttempt: refresh });
         try {
-          response = await this.fetchImpl(`${base}${MODELS_PATH}`, {
+          const probeUrl = `${base}${MODELS_PATH}`;
+          response = await this.fetchImpl(probeUrl, {
             method: 'POST',
-            headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'user-agent': this.userAgent },
+            headers: this.cloudCodeHeaders(token, {}, probeUrl),
             body: JSON.stringify(this.projectRequestBody()),
             signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(MODEL_DISCOVERY_TIMEOUT_MS)]) : AbortSignal.timeout(MODEL_DISCOVERY_TIMEOUT_MS)
           });
@@ -848,9 +1020,10 @@ class DirectAntigravityProvider {
     for (const base of this.baseUrls()) {
       try {
         const requestStartedAt = Date.now();
-        const response = await this.fetchImpl(`${base}${MODELS_PATH}`, {
+        const modelsUrl = `${base}${MODELS_PATH}`;
+        const response = await this.fetchImpl(modelsUrl, {
           method: 'POST',
-          headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'user-agent': this.userAgent },
+          headers: this.cloudCodeHeaders(token, {}, modelsUrl),
           body: JSON.stringify(this.projectRequestBody()),
           signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(MODEL_DISCOVERY_TIMEOUT_MS)]) : AbortSignal.timeout(MODEL_DISCOVERY_TIMEOUT_MS)
         });
@@ -902,9 +1075,10 @@ class DirectAntigravityProvider {
     onUpstreamAttempt?.({ phase: 'start', base, model });
     let response;
     try {
-      response = await this.fetchImpl(`${base}${GENERATE_PATH}`, {
+      const searchUrl = `${base}${GENERATE_PATH}`;
+      response = await this.fetchImpl(searchUrl, {
         method: 'POST', signal,
-        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'user-agent': this.userAgent },
+        headers: this.cloudCodeHeaders(token, {}, searchUrl),
         body: JSON.stringify(body)
       });
       onUpstreamAttempt?.({ phase: 'response', base, model, status: response.status, success: response.ok });
@@ -977,9 +1151,10 @@ class DirectAntigravityProvider {
       onUpstreamAttempt?.({ phase: 'start', base, model });
       try {
         if (log) log.upstreamGenerationAttempts = (log.upstreamGenerationAttempts || 0) + 1;
-        const response = await this.fetchImpl(`${base}${GENERATE_PATH}`, {
+        const imageUrl = `${base}${GENERATE_PATH}`;
+        const response = await this.fetchImpl(imageUrl, {
           method: 'POST', signal,
-          headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'user-agent': this.userAgent },
+          headers: this.cloudCodeHeaders(token, {}, imageUrl),
           body: JSON.stringify(requestBody)
         });
         onUpstreamAttempt?.({ phase: 'response', base, model, status: response.status, success: response.ok });
@@ -1186,7 +1361,7 @@ class DirectAntigravityProvider {
         if (log) log.upstreamGenerationAttempts = (log.upstreamGenerationAttempts || 0) + 1;
         const response = await this.fetchImpl(url, {
           method: 'POST', signal,
-          headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'user-agent': this.userAgent },
+          headers: this.cloudCodeHeaders(token, {}, url),
           body: JSON.stringify(requestBody)
         });
         onUpstreamAttempt?.({ phase: 'response', base, model, status: response.status, success: response.ok });
@@ -1610,5 +1785,7 @@ module.exports = { cleanToolSchema,
   MODEL_SLUG,
   buildDirectRequest,
   buildDirectRequestAsync,
+  foldCommentaryBetweenCallAndResponse,
+  stripCrossFamilyThoughtSignatures,
   stableSessionId
 };

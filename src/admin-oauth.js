@@ -52,7 +52,7 @@ class AdminOAuth {
     };
   }
 
-  async start({ proxyId = '' } = {}) {
+  async start({ proxyId = '', oauthClient = '' } = {}) {
     this.prune();
     if (this.current && ['starting', 'waiting', 'checking'].includes(this.current.state)) {
       throw oauthError('已有授权正在进行，请继续或取消。', 409, 'oauth_flow_busy');
@@ -76,9 +76,10 @@ class AdminOAuth {
     const ready = new Promise((resolve) => { readyResolve = resolve; });
     current.done = Promise.resolve().then(() => {
       const fetchImpl = proxy ? (url, init) => this.proxyManager.via(proxy, url, init, this.fetchImpl) : this.fetchImpl;
-      current.flow = this.flowFactory({ fetchImpl });
+      current.flow = this.flowFactory({ fetchImpl, ...(oauthClient ? { oauthClient } : {}) });
       return current.flow.start({
         signal: current.abort.signal,
+        ...(oauthClient ? { oauthClient } : {}),
         onReady: ({ url }) => {
           if (current.state !== 'starting') return;
           current.state = 'waiting';

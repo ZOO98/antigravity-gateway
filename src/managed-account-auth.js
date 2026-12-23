@@ -4,6 +4,12 @@ const { nativeCloudCodeFetch } = require('./agy-native-transport');
 const crypto = require('node:crypto');
 const { errorDetails } = require('./diagnostic-log');
 const { LocalAgyAuthProvider } = require('./local-agy-auth');
+const {
+  configuredUnifiedCredentials,
+  OAUTH_CLIENT_UNIFIED,
+  isUnifiedOAuthAccount,
+  oauthClientFor
+} = require('./oauth-clients');
 
 function privateAccountIdentity(account) {
   const subject = String(account.subjectId || '').trim();
@@ -26,6 +32,8 @@ function authRecord(account) {
     expiry: account.expiresAt ? new Date(account.expiresAt) : null,
     projectId: account.projectId || '',
     authMethod: account.authMethod || 'consumer',
+    oauthClient: oauthClientFor(account),
+    ...(account.clientId ? { clientId: account.clientId } : {}),
     // This identifier is local-only. Do not migrate unbound legacy state: its
     // contents cannot prove which Google identity originally produced it.
     sourcePath: `managed-account:${account.id}:identity:${privateAccountIdentity(account)}`
@@ -38,12 +46,16 @@ class ManagedAccountAuthProvider {
     this.store = store;
     this.disabled = false;
     this.diagnosticReporter = typeof diagnosticReporter === 'function' ? diagnosticReporter : null;
+    const configuredUnified = isUnifiedOAuthAccount(account) ? configuredUnifiedCredentials() : null;
+    const explicitCredentials = account.clientId && account.clientSecret
+      ? [{ clientId: account.clientId, clientSecret: account.clientSecret }]
+      : configuredUnified
+        ? [{ clientId: configuredUnified.clientId, clientSecret: configuredUnified.clientSecret }]
+        : [];
     this.provider = new LocalAgyAuthProvider({
       fetchImpl,
       agyPath,
-      clientCredentials: account.clientId && account.clientSecret
-        ? [{ clientId: account.clientId, clientSecret: account.clientSecret }]
-        : [],
+      clientCredentials: explicitCredentials,
       useKeychain: false,
       authFile: '__managed_account__'
     });
@@ -56,6 +68,11 @@ class ManagedAccountAuthProvider {
   disable() { this.disabled = true; }
 
   load() { return this.provider.last; }
+
+  async refreshAICodeToken(signal) {
+    if (this.disabled) throw new Error('账号已从账号池删除。');
+    return this.provider.refreshAICodeToken(signal, this.account.refreshToken, { oauthClient: oauthClientFor(this.account) });
+  }
 
   async get(signal, options) {
     if (this.disabled) throw new Error('账号已从账号池删除。');
@@ -87,7 +104,8 @@ class ManagedAccountAuthProvider {
         refreshToken: record.refreshToken,
         expiresAt: record.expiry instanceof Date ? record.expiry.toISOString() : '',
         projectId: record.projectId || this.account.projectId,
-        authMethod: record.authMethod || this.account.authMethod
+        authMethod: record.authMethod || this.account.authMethod,
+        oauthClient: record.oauthClient === OAUTH_CLIENT_UNIFIED ? OAUTH_CLIENT_UNIFIED : oauthClientFor(this.account)
       });
       if (!saved) {
         this.disabled = true;

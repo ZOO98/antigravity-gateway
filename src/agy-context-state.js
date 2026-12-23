@@ -84,7 +84,8 @@ function wireContent(content, entry, { checkpointInstruction = false, nativeStre
 }
 
 function* prepareNativeContextSteps(state, sourceContents, model, { translateHistory = translateSubmittedToolHistory, metadata, now = Date.now(), checkpoint = false, compactionProfile = '', clientProfile = '', imageStore, restoreStreamRecovery = true, toolAdapter } = {}) {
-  const nativeErrors = new Set(), verifiedToolSteps = new Set(), pendingRecovery = {};
+  const previousModel = String(state.currentModel || '');
+  const nativeErrors = new Set(), verifiedToolSteps = new Set(), crossFamilySteps = new Set(), pendingRecovery = {};
   sourceContents = restoreClientProjections(state, sourceContents, model, { nativeErrors, verifiedToolSteps, clientProfile, restoreStreamRecovery, toolAdapter, now,
     ...(!checkpoint ? { pendingRecovery } : {}) });
   const inputContents = pendingRecovery.inputContents || sourceContents;
@@ -146,7 +147,7 @@ function* prepareNativeContextSteps(state, sourceContents, model, { translateHis
   state.timeline = entries.filter((_, i) => i !== instructionIndex).slice(-MAX_TIMELINE);
   rememberTimelineEntries(state, entries.flatMap((entry, index) => index !== instructionIndex && imageLayout(sourceContents[index])
     && !nativeWrapped(sourceContents[index]) ? [{ key: historyKeys[index], entry }] : []), now);
-  const restored = restoreHistory(state, sourceContents, model, { verifiedToolSteps });
+  const restored = restoreHistory(state, sourceContents, model, { verifiedToolSteps, crossFamilySteps });
   // Signatures supplied by the caller are opaque bytes, not proof that this
   // account issued the step at this prefix. Conversely, a genuine upstream
   // step without a signature remains valid evidence of what was actually sent.
@@ -160,6 +161,7 @@ function* prepareNativeContextSteps(state, sourceContents, model, { translateHis
     checkpointInstruction: i === instructionIndex, nativeStreamError: nativeErrors.has(i), imageStore, cascadeId: state.cascadeId, savedPaths
   }));
   return { sourceContents, inputContents, streamRecovery, toolRecovery: pendingRecovery.toolRecovery, unrestoredToolCalls,
+    previousModel, verifiedToolSteps, crossFamilySteps,
     step: Math.max(1, nextStep), checkpoint, compactionProfile, retainedTimeline, imagePaths: savedPaths,
     contents };
 }

@@ -6,6 +6,18 @@ const crypto = require('node:crypto');
 const http = require('node:http');
 const { execFile } = require('node:child_process');
 const { discoverClientCredentials } = require('./local-agy-auth');
+const {
+  FLEXIBLE_API_SCOPE,
+  OAUTH_CLIENT_CONSUMER,
+  OAUTH_CLIENT_UNIFIED,
+  ACCOUNT_TRACK_CONSUMER,
+  configuredLegacyClientId,
+  configuredUnifiedCredentials,
+  configuredUnifiedClientId,
+  normalizeOAuthClient,
+  applyAccountTrackHeader,
+  hasRequiredAntigravityScopes
+} = require('./oauth-clients');
 
 const AUTH_ENDPOINT = 'https://accounts.google.com/o/oauth2/auth';
 const TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
@@ -15,7 +27,7 @@ const ONBOARD_USER_ENDPOINT = 'https://daily-cloudcode-pa.googleapis.com/v1inter
 const API_BASE_URL = 'https://daily-cloudcode-pa.googleapis.com';
 const BASE_URLS = [API_BASE_URL];
 const CALLBACK_PORT = 51121;
-const PREFERRED_OAUTH_CLIENT_ID = '1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com';
+const PREFERRED_OAUTH_CLIENT_ID = configuredLegacyClientId();
 const ANTIGRAVITY_SHORT_USER_AGENT = cliUserAgent();
 const ANTIGRAVITY_ONBOARD_USER_AGENT = ANTIGRAVITY_SHORT_USER_AGENT;
 const SCOPES = [
@@ -110,6 +122,7 @@ class OAuthFlow {
     platform = process.platform,
     timeoutMs = 5 * 60_000,
     clientCredentials = [],
+    oauthClient = '',
     openBrowserImpl = openBrowser,
     onboardAttempts = 5,
     onboardPollMs = 2000
@@ -119,30 +132,54 @@ class OAuthFlow {
     this.platform = platform;
     this.timeoutMs = timeoutMs;
     this.clientCredentials = clientCredentials;
+    this.oauthClient = normalizeOAuthClient(oauthClient || process.env.ANTIGRAVITY_OAUTH_CLIENT) || OAUTH_CLIENT_CONSUMER;
     this.openBrowserImpl = openBrowserImpl;
     this.onboardAttempts = onboardAttempts;
     this.onboardPollMs = onboardPollMs;
     this.active = null;
   }
 
-  async start({ onReady, signal } = {}) {
+  async start({ onReady, signal, oauthClient } = {}) {
     signal?.throwIfAborted();
     if (this.active) throw new Error('已有账号授权正在进行，请先完成或取消当前授权。');
-    const candidates = this.clientCredentials.length ? this.clientCredentials : discoverClientCredentials({ agyPath: this.agyPath });
-    // agy currently embeds more than one historical OAuth client. The
-    // official local session and the maintained Antigravity login flow use
-    // this client; choosing the first arbitrary binary string can authorize
-    // Google successfully but fail to provision a Cloud Code project.
-    const credential = candidates.find((candidate) => candidate.clientId === PREFERRED_OAUTH_CLIENT_ID) || candidates[0];
+    const mode = normalizeOAuthClient(oauthClient) || this.oauthClient;
+    const isUnified = mode === OAUTH_CLIENT_UNIFIED;
+    let candidates;
+    let credential;
+    if (isUnified) {
+      const configuredUnified = configuredUnifiedCredentials();
+      const unifiedId = configuredUnifiedClientId();
+      const explicitUnified = unifiedId
+        ? this.clientCredentials.filter((candidate) => candidate.clientId === unifiedId)
+        : [];
+      if (explicitUnified.length) {
+        candidates = explicitUnified;
+      } else if (configuredUnified) {
+        candidates = [configuredUnified];
+      } else if (this.clientCredentials.length) {
+        candidates = this.clientCredentials;
+      } else {
+        candidates = discoverClientCredentials({ agyPath: this.agyPath });
+      }
+      credential = candidates[0];
+    } else {
+      candidates = this.clientCredentials.length ? this.clientCredentials : discoverClientCredentials({ agyPath: this.agyPath });
+      // agy currently embeds more than one historical OAuth client. The
+      // official local session and the maintained Antigravity login flow use
+      // this client; choosing the first arbitrary binary string can authorize
+      // Google successfully but fail to provision a Cloud Code project.
+      credential = (PREFERRED_OAUTH_CLIENT_ID && candidates.find((candidate) => candidate.clientId === PREFERRED_OAUTH_CLIENT_ID)) || candidates[0];
+    }
     if (!credential) throw new Error('无法从本地 agy 安装中发现 OAuth 客户端配置。');
     const state = crypto.randomBytes(24).toString('hex');
     const codeVerifier = crypto.randomBytes(32).toString('base64url');
     const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
     const callback = await this._callbackServer(state);
     const redirectUri = `http://localhost:${callback.port}/oauth-callback`;
+    const scope = isUnified ? FLEXIBLE_API_SCOPE : SCOPES.join(' ');
     const params = new URLSearchParams({
       access_type: 'offline', client_id: credential.clientId, prompt: 'consent', redirect_uri: redirectUri,
-      response_type: 'code', scope: SCOPES.join(' '), state,
+      response_type: 'code', scope, state,
       code_challenge: codeChallenge, code_challenge_method: 'S256'
     });
     params.sort();
@@ -180,7 +217,8 @@ class OAuthFlow {
         redirectUri,
         candidates.filter((candidate) => candidate.clientId === credential.clientId),
         controller.signal,
-        codeVerifier
+        codeVerifier,
+        { oauthClient: isUnified ? OAUTH_CLIENT_UNIFIED : OAUTH_CLIENT_CONSUMER }
       );
       return account;
     } finally {
@@ -197,7 +235,25 @@ class OAuthFlow {
     return true;
   }
 
-  async _exchange(code, redirectUri, credentials, signal, codeVerifier) {
+  async _refreshUnifiedBroadToken(refreshToken, credential, signal) {
+    const form = new URLSearchParams({
+      client_id: credential.clientId,
+      client_secret: credential.clientSecret,
+      grant_type: 'refresh_token',
+      refresh_token: refreshToken
+    });
+    form.sort();
+    const response = await this.fetchImpl(TOKEN_ENDPOINT, {
+      method: 'POST', signal,
+      headers: { 'user-agent': 'Go-http-client/2.0', 'content-type': 'application/x-www-form-urlencoded' },
+      body: form
+    });
+    return responseJson(response, 'OAuth Unified 宽作用域刷新');
+  }
+
+  async _exchange(code, redirectUri, credentials, signal, codeVerifier, { oauthClient = OAUTH_CLIENT_CONSUMER } = {}) {
+    const isUnified = oauthClient === OAUTH_CLIENT_UNIFIED;
+    const accountTrack = isUnified ? ACCOUNT_TRACK_CONSUMER : '';
     let token;
     let tokenCredential;
     let lastError;
@@ -216,9 +272,26 @@ class OAuthFlow {
       } catch (error) { lastError = error; }
     }
     if (!token) throw lastError || new Error('OAuth token 交换失败。');
-    const accessToken = firstString(token.access_token, token.accessToken);
-    const refreshToken = firstString(token.refresh_token, token.refreshToken);
+    let accessToken = firstString(token.access_token, token.accessToken);
+    let refreshToken = firstString(token.refresh_token, token.refreshToken);
+    let expiresIn = token.expires_in;
+    let grantedScope = firstString(token.scope);
     if (!accessToken || !refreshToken) throw new Error('OAuth 未返回完整的 access token 和 refresh token。');
+
+    // Unified OAuth with flexible-api may return a narrow initial scope
+    // (e.g. flexible-api or openid/email only). Perform a broad refresh with
+    // UnifiedClientID/UnifiedClientSecret to obtain full discovery scopes.
+    if (isUnified && !hasRequiredAntigravityScopes(grantedScope)) {
+      const refreshed = await this._refreshUnifiedBroadToken(refreshToken, tokenCredential, signal);
+      const refreshedAccess = firstString(refreshed.access_token, refreshed.accessToken);
+      if (!refreshedAccess) throw new Error('OAuth Unified 宽作用域刷新未返回 access token。');
+      accessToken = refreshedAccess;
+      const rotatedRefresh = firstString(refreshed.refresh_token, refreshed.refreshToken);
+      if (rotatedRefresh) refreshToken = rotatedRefresh;
+      if (Number(refreshed.expires_in) > 0) expiresIn = refreshed.expires_in;
+      const refreshedScope = firstString(refreshed.scope);
+      if (refreshedScope) grantedScope = refreshedScope;
+    }
 
     const userResponse = await this.fetchImpl(USERINFO_ENDPOINT, {
       headers: { authorization: `Bearer ${accessToken}`, 'user-agent': 'Go-http-client/2.0' }, signal
@@ -233,13 +306,15 @@ class OAuthFlow {
     let loadError = null;
     for (const base of BASE_URLS) {
       try {
-        const response = await this.fetchImpl(`${base}${LOAD_CODE_ASSIST_PATH}`, {
+        const loadUrl = `${base}${LOAD_CODE_ASSIST_PATH}`;
+        const loadHeaders = applyAccountTrackHeader({
+          authorization: `Bearer ${accessToken}`,
+          'content-type': 'application/json',
+          'user-agent': ANTIGRAVITY_SHORT_USER_AGENT
+        }, accountTrack, loadUrl);
+        const response = await this.fetchImpl(loadUrl, {
           method: 'POST', signal,
-          headers: {
-            authorization: `Bearer ${accessToken}`,
-            'content-type': 'application/json',
-            'user-agent': ANTIGRAVITY_SHORT_USER_AGENT
-          },
+          headers: loadHeaders,
           body: JSON.stringify({ metadata: { ideType: 'ANTIGRAVITY' } })
         });
         const body = await responseJson(response, 'Antigravity 项目发现');
@@ -254,8 +329,8 @@ class OAuthFlow {
       }
     }
     if (!projectId && loadBody) {
-      projectId = await this._onboard(accessToken, defaultTierId(loadBody), signal);
-      if (!projectId) projectId = await this._pollProject(accessToken, signal);
+      projectId = await this._onboard(accessToken, defaultTierId(loadBody), signal, accountTrack);
+      if (!projectId) projectId = await this._pollProject(accessToken, signal, accountTrack);
     }
     if (!projectId) {
       throw loadError || new Error('Google OAuth 授权已完成，但 Antigravity 没有为该账号返回 project ID，因此账号尚未添加。请确认该账号能够在官方 Antigravity 中正常使用后重新输入 add。');
@@ -264,13 +339,19 @@ class OAuthFlow {
       email, subjectId, accessToken, refreshToken, projectId,
       clientId: tokenCredential.clientId,
       clientSecret: tokenCredential.clientSecret,
-      expiresAt: token.expires_in ? new Date(Date.now() + Number(token.expires_in) * 1000).toISOString() : '',
+      oauthClient: isUnified ? OAUTH_CLIENT_UNIFIED : OAUTH_CLIENT_CONSUMER,
+      ...(grantedScope ? { scope: grantedScope } : {}),
+      expiresAt: expiresIn ? new Date(Date.now() + Number(expiresIn) * 1000).toISOString() : '',
       authMethod: 'consumer', source: 'manual-oauth', enabled: true, weight: 1
     };
   }
 
-  async _onboard(accessToken, tierId, signal) {
-    const headers = { authorization: `Bearer ${accessToken}`, 'user-agent': cliUserAgent() };
+  async _onboard(accessToken, tierId, signal, accountTrack = '') {
+    const headers = applyAccountTrackHeader(
+      { authorization: `Bearer ${accessToken}`, 'user-agent': cliUserAgent() },
+      accountTrack,
+      ONBOARD_USER_ENDPOINT
+    );
     signal?.throwIfAborted();
     const response = await this.fetchImpl(ONBOARD_USER_ENDPOINT, {
       method: 'POST', signal,
@@ -298,18 +379,20 @@ class OAuthFlow {
     throw new Error(`Antigravity 账号初始化在 ${attempts} 次状态检查后仍未完成。`);
   }
 
-  async _pollProject(accessToken, signal) {
+  async _pollProject(accessToken, signal, accountTrack = '') {
     let lastError = null;
     for (let attempt = 1; attempt <= this.onboardAttempts; attempt += 1) {
       for (const base of BASE_URLS) {
         try {
-          const response = await this.fetchImpl(`${base}${LOAD_CODE_ASSIST_PATH}`, {
+          const pollUrl = `${base}${LOAD_CODE_ASSIST_PATH}`;
+          const pollHeaders = applyAccountTrackHeader({
+            authorization: `Bearer ${accessToken}`,
+            'content-type': 'application/json',
+            'user-agent': ANTIGRAVITY_SHORT_USER_AGENT
+          }, accountTrack, pollUrl);
+          const response = await this.fetchImpl(pollUrl, {
             method: 'POST', signal,
-            headers: {
-              authorization: `Bearer ${accessToken}`,
-                'content-type': 'application/json',
-              'user-agent': ANTIGRAVITY_SHORT_USER_AGENT
-            },
+            headers: pollHeaders,
             body: JSON.stringify({ metadata: { ideType: 'ANTIGRAVITY' } })
           });
           const body = await responseJson(response, 'Antigravity 项目确认');

@@ -591,7 +591,21 @@ async function handleAdminRequest({ req, res, route, requestUrl, deps }) {
           source: 'cloudcode'
         };
       });
-      sendJson(res, 200, { ok: true, data: { items, ...deps.modelDiscovery?.() } });
+      sendJson(res, 200, {
+        ok: true,
+        data: {
+          items,
+          hide_unlisted_official_models: Boolean(deps.modelSettings.hideUnlistedOfficialModels?.()),
+          ...deps.modelDiscovery?.()
+        }
+      });
+      return;
+    }
+    if (route === `${PREFIX}/models/settings` && (req.method === 'PATCH' || req.method === 'POST')) {
+      if (!deps.modelSettings?.updateGlobalSettings) throw Object.assign(new Error('模型设置未启用。'), { status: 503, code: 'models_disabled' });
+      const body = await readJson(req);
+      const settings = deps.modelSettings.updateGlobalSettings(body);
+      sendJson(res, 200, { ok: true, data: settings });
       return;
     }
     if (route === `${PREFIX}/models/discover` && req.method === 'POST') {
@@ -635,7 +649,10 @@ async function handleAdminRequest({ req, res, route, requestUrl, deps }) {
     if (req.method === 'POST' && route === `${PREFIX}/accounts/oauth/start`) {
       const body = await readJson(req);
       const provider = oauthProvider(body.provider);
-      const status = await deps.adminOAuth.start({ proxyId: String(body.proxyId || '') });
+      const status = await deps.adminOAuth.start({
+        proxyId: String(body.proxyId || ''),
+        ...(body.oauthClient ? { oauthClient: String(body.oauthClient) } : {})
+      });
       sendJson(res, 200, { ok: true, data: { provider, ...status } });
       return;
     }

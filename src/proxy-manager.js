@@ -8,12 +8,55 @@ const { ProxyAgent } = require('undici');
 const { AccountStoragePermissions } = require('./account-storage-permissions');
 
 function invalid(message, status = 400) { return Object.assign(new Error(message), { status, code: 'proxy_management_error' }); }
+function decodeCredentialPart(raw) {
+  if (!raw) return '';
+  try { return decodeURIComponent(raw); }
+  catch { throw invalid('代理认证凭据包含无效的百分号编码。'); }
+}
+function parseProxyCredentials(value) {
+  const url = new URL(value);
+  const username = decodeCredentialPart(url.username);
+  const password = decodeCredentialPart(url.password);
+  const authenticated = Boolean(url.username || url.password);
+  const token = authenticated ? `Basic ${Buffer.from(`${username}:${password}`, 'utf8').toString('base64')}` : '';
+  return {
+    uri: `${url.protocol}//${url.host}`,
+    username,
+    password,
+    authenticated,
+    token
+  };
+}
+function defaultProxyAgentFactory(rawUrl) {
+  const parsed = parseProxyCredentials(rawUrl);
+  return parsed.authenticated
+    ? new ProxyAgent({ uri: parsed.uri, token: parsed.token })
+    : new ProxyAgent(parsed.uri);
+}
+function classifyProxyCheckError(error) {
+  const status = Number(error?.statusCode || error?.status || error?.cause?.statusCode || error?.cause?.status || 0);
+  const code = String(error?.code || error?.cause?.code || '').toUpperCase();
+  const name = String(error?.name || error?.cause?.name || '');
+  const message = `${error?.message || ''} ${error?.cause?.message || ''}`;
+  if (status === 407 || /\b407\b|proxy\s+auth(?:entication)?\s+required/i.test(message)) {
+    return { status: 407, errorType: 'proxy_auth_failed', error: '代理鉴权失败（HTTP 407），请检查代理用户名和密码。' };
+  }
+  if (name === 'TimeoutError' || name === 'AbortError' || code === 'ETIMEDOUT'
+    || code === 'UND_ERR_CONNECT_TIMEOUT' || code === 'UND_ERR_HEADERS_TIMEOUT'
+    || /timed?\s*out|timeout/i.test(message)) {
+    return { errorType: 'timeout', error: '代理连通性检测超时。' };
+  }
+  return { errorType: 'network', error: '代理连通性检测失败（网络或连接错误）。' };
+}
 function endpoint(value) {
   let url;
   try { url = new URL(value); } catch { throw invalid('代理地址无效。'); }
   if (!['http:', 'https:'].includes(url.protocol) || !url.hostname || url.pathname !== '/' || url.search || url.hash) {
     throw invalid('代理地址须为 HTTP/HTTPS URL，不支持路径、查询参数或片段。');
   }
+  // Validate percent-encoding of embedded credentials eagerly so bad URLs are rejected at save time.
+  decodeCredentialPart(url.username);
+  decodeCredentialPart(url.password);
   return url.href;
 }
 function id(value) {
@@ -22,7 +65,7 @@ function id(value) {
 }
 
 class ProxyManager {
-  constructor({ configDir, fetchImpl = globalThis.fetch, agentFactory = (url) => new ProxyAgent(url), requireBinding = false, directoryGuard = null } = {}) {
+  constructor({ configDir, fetchImpl = globalThis.fetch, agentFactory = defaultProxyAgentFactory, requireBinding = false, directoryGuard = null } = {}) {
     this.file = path.join(configDir, 'proxies.json');
     this.directoryGuard = directoryGuard;
     this.ownedRevision = null;
@@ -303,8 +346,29 @@ class ProxyManager {
     try {
       const response = await this.via(proxy, 'https://www.gstatic.com/generate_204', { signal: AbortSignal.timeout(10_000), redirect: 'error' });
       await response.body?.cancel();
-      result = { ok: response.status === 204, status: response.status, checkedAt: new Date().toISOString(), latencyMs: Date.now() - start };
-    } catch { result = { ok: false, checkedAt: new Date().toISOString(), latencyMs: Date.now() - start, error: '代理连通性检测失败（网络或超时）。' }; }
+      if (response.status === 407) {
+        result = {
+          ok: false,
+          status: 407,
+          errorType: 'proxy_auth_failed',
+          checkedAt: new Date().toISOString(),
+          latencyMs: Date.now() - start,
+          error: '代理鉴权失败（HTTP 407），请检查代理用户名和密码。'
+        };
+      } else {
+        result = { ok: response.status === 204, status: response.status, checkedAt: new Date().toISOString(), latencyMs: Date.now() - start };
+      }
+    } catch (error) {
+      const classified = classifyProxyCheckError(error);
+      result = {
+        ok: false,
+        ...(classified.status ? { status: classified.status } : {}),
+        errorType: classified.errorType,
+        checkedAt: new Date().toISOString(),
+        latencyMs: Date.now() - start,
+        error: classified.error
+      };
+    }
     if (this.state.proxies.find((p) => p.id === proxyId)?.url === proxy.url) this.checks.set(proxyId, result);
     return result;
   }
@@ -312,4 +376,4 @@ class ProxyManager {
   async close({ force = false } = {}) { for (const url of this.agents.keys()) closeNativeProxy(url); await Promise.allSettled([...this.agents.values()].map((agent) => force && agent.destroy ? agent.destroy() : agent.close())); this.agents.clear(); }
 }
 
-module.exports = { ProxyManager };
+module.exports = { ProxyManager, parseProxyCredentials, classifyProxyCheckError };

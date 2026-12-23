@@ -56,6 +56,8 @@ class LocalAccountImporter {
       refreshToken,
       projectId,
       expiresAt: expiry,
+      ...(local.oauthClient ? { oauthClient: local.oauthClient } : {}),
+      ...(local.clientId ? { clientId: local.clientId } : {}),
       authMethod: local.authMethod || 'consumer',
       source: 'local-agy-import',
       enabled: true,
