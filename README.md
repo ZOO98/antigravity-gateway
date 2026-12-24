@@ -1,3 +1,7 @@
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
+
+> **License Notice**: Upstream code retains its original [LICENSE](./LICENSE); all modifications and additions by ZOO98 are licensed under [MITNC-1.1 (MIT + No Capture)](./LICENSE-MITNC).
+
 # Antigravity Gateway · Bailey Edition
 
 **本地改动（未发布）** · [独立管理后台](manager/README.md) 支持五档账号分类与组合筛选、TOS 人工复核提醒和出口分布统计。分类仅供管理，不改变调度与权限。
