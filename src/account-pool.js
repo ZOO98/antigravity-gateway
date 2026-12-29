@@ -533,13 +533,21 @@ class AccountPool {
     const poolRemainingMs = Number.isFinite(remainingMs) && remainingMs > 0 ? remainingMs : 0;
     error.localCooldownMs = poolRemainingMs;
     // Align terminal pool-wide 429 cooldown Retry-After / resets_in_seconds /
-    // resets_at with the earliest recovering account deadline in the pool, not
-    // the last failing account's longer cooldown (CLIProxyAPI #9365).
+    // resets_at with the earliest recovering account deadline in the pool,
+    // while preserving upstream Retry-After headers on explicit upstream 429
+    // evidence responses that already carry local_cooldown_seconds separately
+    // (CLIProxyAPI #9365 + Bailey upstream-429-http contract).
     if (poolRemainingMs > 0) {
-      error.retryAfterMs = poolRemainingMs;
       error.poolCooldownDeadlineMs = now + poolRemainingMs;
-      if (error.details) {
-        error.details = reconcilePoolCooldownDetails(error.details, error.poolCooldownDeadlineMs, now);
+      const reconciledDetails = error.details
+        ? reconcilePoolCooldownDetails(error.details, error.poolCooldownDeadlineMs, now)
+        : error.details;
+      const detailsReconciled = reconciledDetails !== error.details;
+      if (detailsReconciled) error.details = reconciledDetails;
+      if (error.firstUpstream429 && !detailsReconciled) {
+        error.retryAfterMs = Math.max(Number(error.retryAfterMs) || 0, poolRemainingMs);
+      } else {
+        error.retryAfterMs = poolRemainingMs;
       }
     } else {
       error.retryAfterMs = Math.max(Number(error.retryAfterMs) || 0, 0);
