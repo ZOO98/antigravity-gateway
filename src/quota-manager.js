@@ -43,14 +43,37 @@ function planFamily(plan, { isWorkspaceUser = false } = {}) {
   return '';
 }
 
-// 根据上游真实套餐推导 adminTier：
+// 根据抓取的模型列表或额度分组判断该账号是否拥有 Claude 额度权益：
+// - 模型目录非空时，只要包含 claude* 模型条目即视为有 Claude 额度（即使当前余量为 0 也保留权益判定）
+// - 模型目录为空但额度分组非空时，检查是否存在 3p / Claude 额度组
+// - 两者均为空时返回 null（无足够信号，调用方回退保留原标注）
+function hasClaudeQuotaSignal({ models, groups } = {}) {
+  const modelIds = models && typeof models === 'object' ? Object.keys(models) : [];
+  if (modelIds.length > 0) {
+    return modelIds.some((id) => /^claude(?:-|$)/i.test(String(id || '').trim()));
+  }
+  const groupList = Array.isArray(groups) ? groups : [];
+  if (groupList.length > 0) {
+    return groupList.some((group) => {
+      const id = String(group?.id || '').trim().toLowerCase();
+      const label = `${group?.displayName || ''} ${group?.description || ''}`;
+      const hasBuckets = Array.isArray(group?.buckets) && group.buckets.length > 0;
+      return hasBuckets && (id === '3p' || id === 'claude' || id === 'claude-gpt' || /\bclaude\b/i.test(label));
+    });
+  }
+  return null;
+}
+
+// 根据上游真实套餐与抓取的模型额度推导 adminTier：
 // - 上游明确为 Free 时直接同步为 free（捕获试用 Pro 到期或付费降级）
-// - 上游为 Pro 时保留用户已标注的 paidPro / trialPro，其它情况保守归为 trialPro
+// - 上游为 Pro 时按抓取的模型/额度分组区分付费 Pro 与试用 Pro：
+//   有 Claude 额度 => paidPro；无 Claude 额度 => trialPro；
+//   若未能抓到模型与分组信号，则保留用户已标注的 paidPro / trialPro，其它情况保守归为 trialPro
 // - 上游为 Plus（g1-plus-tier）时归属付费 Pro 族：保留已有 paidPro / trialPro，未标注或原为 free 时默认 paidPro
 // - 上游为 Workspace（ws-* / isWorkspaceUser）时归属付费族：保留已有付费/Ultra 标注，未标注或原为 free 时默认 paidPro
 // - 上游为 Ultra 时保留用户已标注的 ultra20x / ultra5x，其它情况归为 ultra5x
 // - 上游未返回可识别套餐时保持原值不变
-function inferAdminTier(plan, currentTier = '', { isWorkspaceUser = false } = {}) {
+function inferAdminTier(plan, currentTier = '', { isWorkspaceUser = false, models, groups } = {}) {
   const family = planFamily(plan, { isWorkspaceUser });
   const current = String(currentTier || '');
   if (family === 'free') return 'free';
@@ -60,7 +83,12 @@ function inferAdminTier(plan, currentTier = '', { isWorkspaceUser = false } = {}
       ? current
       : 'paidPro';
   }
-  if (family === 'pro') return (current === 'paidPro' || current === 'trialPro') ? current : 'trialPro';
+  if (family === 'pro') {
+    const hasClaude = hasClaudeQuotaSignal({ models, groups });
+    if (hasClaude === true) return 'paidPro';
+    if (hasClaude === false) return 'trialPro';
+    return (current === 'paidPro' || current === 'trialPro') ? current : 'trialPro';
+  }
   if (family === 'ultra') return (current === 'ultra20x' || current === 'ultra5x') ? current : 'ultra5x';
   return current;
 }
@@ -384,9 +412,23 @@ class QuotaManager {
             const previousPlan = String(previous.plan || entry.account.planName || '');
             const previousTier = String(entry.account.adminTier || '');
             const detectedPlan = credits.plan || previousPlan;
-            const nextTier = (credits.plan || credits.isWorkspaceUser)
-              ? inferAdminTier(credits.plan, previousTier, { isWorkspaceUser: credits.isWorkspaceUser === true })
-              : previousTier;
+
+            // 同步拉取模型目录（用于按是否有 Claude 额度区分付费 Pro / 试用 Pro）；失败不影响套餐检测也不污染健康状态。
+            let fetchedModels = null;
+            const catalogRequestStartedAt = Date.now();
+            try {
+              const modelsBody = await fetchJson(provider, token, MODELS_PATH, provider.projectRequestBody?.() || {});
+              const parsedModels = modelQuotaSnapshot(modelsBody);
+              if (Object.keys(parsedModels).length > 0) {
+                fetchedModels = parsedModels;
+                if (this.usableEntry(entry)
+                  && modelsBody?.models && typeof modelsBody.models === 'object'
+                  && typeof provider.recordDiscoveredModels === 'function') {
+                  const catalog = provider.recordDiscoveredModels(modelsBody, catalogRequestStartedAt);
+                  this.accountPool.recordModelCatalog?.(entry, catalog);
+                }
+              }
+            } catch { /* 模型目录顺带刷新失败不影响套餐检测 */ }
 
             // 只在健康启用账号上顺带刷新额度分组；暂停或异常账号只更新套餐，不干扰健康状态。
             let usageGroups = null;
@@ -400,17 +442,26 @@ class QuotaManager {
             const now = this.now();
             const observedAt = new Date(now).toISOString();
             const expiresAt = new Date(now + this.staleTtlMs).toISOString();
-            const groups = usageGroups ?? (previous.groups || []);
-            const groupsObservedAt = usageGroups ? observedAt : (previous.groupsObservedAt || previous.observedAt || '');
-            const groupsExpiresAt = usageGroups ? expiresAt : (previous.groupsExpiresAt || previous.expiresAt || '');
-            const models = previous.models || {};
-            const modelsExpiresAt = previous.modelsExpiresAt || previous.expiresAt || '';
+            const models = fetchedModels ?? (previous.models || {});
+            const modelsExpiresAt = fetchedModels ? expiresAt : (previous.modelsExpiresAt || previous.expiresAt || '');
+            const synthesizedGroups = (!usageGroups || !usageGroups.length) && fetchedModels
+              ? synthesizeGroupsFromModels(fetchedModels, now)
+              : [];
+            const groups = (usageGroups && usageGroups.length)
+              ? usageGroups
+              : (synthesizedGroups.length ? synthesizedGroups : (previous.groups || []));
+            const groupsFresh = Boolean((usageGroups && usageGroups.length) || synthesizedGroups.length);
+            const groupsObservedAt = groupsFresh ? observedAt : (previous.groupsObservedAt || previous.observedAt || '');
+            const groupsExpiresAt = groupsFresh ? expiresAt : (previous.groupsExpiresAt || previous.expiresAt || '');
+            const nextTier = (credits.plan || credits.isWorkspaceUser)
+              ? inferAdminTier(credits.plan, previousTier, { isWorkspaceUser: credits.isWorkspaceUser === true, models, groups })
+              : previousTier;
             this.snapshots[accountId] = {
               ...previous,
               accountId,
               email: entry.account.email,
               observedAt,
-              expiresAt: usageGroups ? expiresAt : (previous.expiresAt || expiresAt),
+              expiresAt: (groupsFresh || fetchedModels) ? expiresAt : (previous.expiresAt || expiresAt),
               groupsObservedAt,
               groupsExpiresAt,
               modelsExpiresAt,
@@ -566,6 +617,16 @@ class QuotaManager {
         models
       };
       this.snapshots[accountId] = snapshot;
+      // 完整刷新获取到套餐或模型目录后，自动按新规则同步 adminTier（如 Pro 按是否有 Claude 额度区分付费/试用 Pro，或 Workspace/Plus）。
+      const detectedPlan = String(snapshot.plan || entry.account.planName || '');
+      if (!summaryOnly && (detectedPlan || credits.isWorkspaceUser) && (loadResult.status === 'fulfilled' || modelsCurrent)) {
+        const nextTier = inferAdminTier(detectedPlan, entry.account.adminTier || '', {
+          isWorkspaceUser: credits.isWorkspaceUser === true,
+          models,
+          groups
+        });
+        this.accountPool.applyDetectedPlan?.(accountId, { planName: detectedPlan, adminTier: nextTier });
+      }
       // The periodic full-pool refresh persists its batch once, rather than
       // writing the complete quota file once for every account.
       if (!this.refreshing) this.save();
@@ -640,4 +701,4 @@ class QuotaManager {
   }
 }
 
-module.exports = { QuotaManager, REFRESH_INTERVAL_MS, TARGETED_REFRESH_MIN_INTERVAL_MS, creditSnapshot, inferAdminTier, modelQuotaSnapshot, planFamily, synthesizeGroupsFromModels, usageQuotaSnapshot };
+module.exports = { QuotaManager, REFRESH_INTERVAL_MS, TARGETED_REFRESH_MIN_INTERVAL_MS, creditSnapshot, hasClaudeQuotaSignal, inferAdminTier, modelQuotaSnapshot, planFamily, synthesizeGroupsFromModels, usageQuotaSnapshot };
