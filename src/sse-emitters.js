@@ -5,8 +5,25 @@ const { clientError } = require('./client-error');
 const { streamTextRemainder } = require('./artifacts');
 const { writeStream, streamReady, endStream } = require('./sse-writer');
 
+const ANTHROPIC_ERROR_SENT = Symbol('anthropicErrorSent');
+
 function sendSse(res, event, data) {
   writeStream(res, `${event ? `event: ${event}\n` : ''}data: ${JSON.stringify(data)}\n\n`);
+}
+
+// Emit a properly framed Anthropic SSE `event: error` once on a started stream
+// so Anthropic SDKs dispatch the failure cleanly instead of seeing bare JSON or
+// a cut-off stream (sub2api 7156419).
+function emitAnthropicStreamError(res, error) {
+  if (!res || res.destroyed || res.writableEnded || res[ANTHROPIC_ERROR_SENT]) return false;
+  res[ANTHROPIC_ERROR_SENT] = true;
+  if (!res.headersSent) {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
+    res.flushHeaders?.();
+  }
+  sendSse(res, 'error', { type: 'error', error: clientError(error) });
+  endStream(res);
+  return true;
 }
 
 function beginSse(res) {
@@ -32,12 +49,13 @@ function textStreamingAllowed(normalized, { direct = true } = {}) {
 function createAnthropicTextEmitter(res, model) {
   const id = `msg_${crypto.randomUUID().replaceAll('-', '')}`;
   let started = false;
+  let terminated = false;
   let blockCount = 0;
   let activeBlock = null;
   let emittedText = '';
   let emittedThinking = '';
   const start = () => {
-    if (started) return;
+    if (started || terminated) return;
     started = true;
     sendSse(res, 'message_start', { type: 'message_start', message: {
       id, type: 'message', role: 'assistant', model, content: [], stop_reason: null, stop_sequence: null,
@@ -49,6 +67,7 @@ function createAnthropicTextEmitter(res, model) {
     activeBlock = null;
   };
   const emitBlock = (kind, text) => {
+    if (terminated) return;
     text = String(text || '');
     if (!text) return;
     start();
@@ -77,9 +96,15 @@ function createAnthropicTextEmitter(res, model) {
     sendSse(res, 'content_block_stop', { type: 'content_block_stop', index });
   };
   return {
-    onDelta: (text) => { emitBlock('text', text); return streamReady(res); },
-    onThinkingDelta: (text) => { emitBlock('thinking', text); return streamReady(res); },
+    onDelta: (text) => { if (terminated) return; emitBlock('text', text); return streamReady(res); },
+    onThinkingDelta: (text) => { if (terminated) return; emitBlock('thinking', text); return streamReady(res); },
+    fail: (error) => {
+      if (terminated) return;
+      terminated = true;
+      emitAnthropicStreamError(res, error);
+    },
     finish: (body) => {
+      if (terminated) return;
       start();
       const blocks = body.content || [];
       const finalThinking = blocks.filter(block => block.type === 'thinking' && !block.signature).map(block => block.thinking || '').join('');
@@ -91,6 +116,7 @@ function createAnthropicTextEmitter(res, model) {
         if (block.type === 'text' || (block.type === 'thinking' && !block.signature)) continue;
         emitDeferredBlock(block);
       }
+      terminated = true;
       // message_start went out before upstream usage existed; message_delta usage is cumulative per the Messages API.
       sendSse(res, 'message_delta', {
         type: 'message_delta',
@@ -358,6 +384,7 @@ module.exports = {
   createChatTextEmitter,
   createResponsesTextEmitter,
   emitAnthropicStream,
+  emitAnthropicStreamError,
   emitChatStream,
   emitResponsesItem,
   emitResponsesStream,

@@ -9,6 +9,7 @@ const schemaBoundary = new AsyncLocalStorage();
 const MAX_SCHEMA_BYTES = 1024 * 1024;
 const MAX_VALUE_BYTES = 4 * 1024 * 1024;
 const MAX_SCHEMA_DEPTH = 64;
+const MAX_TOOL_DEFINITION_DEPTH = 128;
 const MAX_COMPILED_CACHE = 2048;
 const DEFAULT_LIMITS = Object.freeze({ workers: 2, queue: 32, queueBytes: 8 * 1024 * 1024,
   compileMs: 1000, validateMs: 250, queueMs: 2000, startupMs: 10000, memoryMb: 64, idleMs: 30000 });
@@ -24,6 +25,24 @@ function withAsyncSchemaBoundary(callback) { return schemaBoundary.run(true, cal
 function assertSyncAllowed() {
   if (schemaBoundary.getStore()) throw failure('HTTP 请求不能使用同步 Schema 校验路径。', 'schema_sync_forbidden', 500);
 }
+function assertToolSchemaDepth(tools, maxDepth = MAX_TOOL_DEFINITION_DEPTH) {
+  if (!Array.isArray(tools)) return;
+  for (let index = 0; index < tools.length; index += 1) {
+    const tool = tools[index];
+    if (!tool || typeof tool !== 'object') continue;
+    const stack = [[tool, 0]];
+    while (stack.length > 0) {
+      const [node, depth] = stack.pop();
+      if (depth > maxDepth) {
+        throw failure(`tools[${index}] 嵌套深度超过 ${maxDepth} 层上限。`, 'invalid_tool_schema', 400);
+      }
+      for (const value of Object.values(node)) {
+        if (value && typeof value === 'object') stack.push([value, depth + 1]);
+      }
+    }
+  }
+}
+
 function serialize(value, limit, label) {
   let result;
   try { result = JSON.stringify(value); }
@@ -233,4 +252,4 @@ function validateSchema(value, schema) {
 }
 async function closeSchemaWorkers() { const current = defaultPool; defaultPool = null; await current?.close(); }
 module.exports = { compileSchema, validateSchema, compileSchemaAsync, validateSchemaAsync, SchemaContractError,
-  MAX_SCHEMA_BYTES, MAX_SCHEMA_DEPTH, MAX_VALUE_BYTES, DEFAULT_LIMITS, SchemaWorkerPool, closeSchemaWorkers, withAsyncSchemaBoundary };
+  assertToolSchemaDepth, MAX_SCHEMA_BYTES, MAX_SCHEMA_DEPTH, MAX_TOOL_DEFINITION_DEPTH, MAX_VALUE_BYTES, DEFAULT_LIMITS, SchemaWorkerPool, closeSchemaWorkers, withAsyncSchemaBoundary };

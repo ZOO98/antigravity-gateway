@@ -12,14 +12,20 @@ const {
   configuredUnifiedCredentials,
   configuredUnifiedClientId,
   AICODE_SCOPE,
+  UNIFIED_BUSINESS_SCOPES,
   OAUTH_CLIENT_UNIFIED,
+  ACCOUNT_TRACK_BUSINESS,
   isUnifiedOAuthAccount,
   accountTrackFor,
+  unifiedRefreshScopeFor,
+  hasAICodeScope,
+  isUnifiedOAuthScopeRefusal,
   applyAccountTrackHeader
 } = require('./oauth-clients');
 const { nativeCloudCodeFetch } = require('./agy-native-transport');
 const { AgySessionStore, newState, contentFingerprint, restoreClientProjections, recordClientProjection,
-  recordStreamProjection, recordStreamRecovery, clearStreamRecovery, recordToolStreamError } = require('./agy-session-state');
+  recordStreamProjection, recordStreamRecovery, clearStreamRecovery, recordToolStreamError,
+  isServerSideToolPart, isReplayInvalidationError, invalidateSessionReplayEntries } = require('./agy-session-state');
 const { deliveryText, streamTextRemainder } = require('./artifacts');
 const { prepareNativeContext, prepareNativeContextAsync, completeNativeContext, interruptNativeContext, interruptCheckpointContext, continueInterruptedStream } = require('./agy-context-state');
 const { isStreamError } = require('./agy-stream-recovery');
@@ -329,11 +335,29 @@ function stripCrossFamilyThoughtSignatures(contents, targetModel, { previousMode
   return contents;
 }
 
+function allowsDummyThoughtSignature(model) {
+  return modelFamily(model) !== 'claude';
+}
+
+// Restrict fallback skip_thought_signature_validator injection to ONLY the
+// first emitted functionCall of each model turn, while preserving valid
+// sibling Gemini signatures and stripping redundant sibling bypass sentinels
+// (CLIProxyAPI #9281 / 8dbe34f; sub2api 7821cc6).
 function ensureToolSignatures(contents, model) {
-  if (!requiresToolSignature(model)) return contents;
+  if (!allowsDummyThoughtSignature(model) || !requiresToolSignature(model)) return contents;
   for (const content of contents) {
-    const firstCall = content.parts?.find(p => p.functionCall);
-    if (firstCall) firstCall.thoughtSignature = readThoughtSignature(firstCall) || THOUGHT_SIGNATURE_SENTINEL;
+    if (!Array.isArray(content?.parts)) continue;
+    let seenFunctionCall = false;
+    for (const part of content.parts) {
+      if (!part?.functionCall || isServerSideToolPart(part)) continue;
+      const sig = readThoughtSignature(part);
+      if (!seenFunctionCall) {
+        seenFunctionCall = true;
+        part.thoughtSignature = sig || THOUGHT_SIGNATURE_SENTINEL;
+      } else if (sig === THOUGHT_SIGNATURE_SENTINEL) {
+        delete part.thoughtSignature;
+      }
+    }
   }
   return contents;
 }
@@ -544,13 +568,15 @@ function jsonFromSseLine(line) {
 }
 
 function usageFrom(value, { partial = false } = {}) {
-  const usage = value?.usageMetadata || value?.response?.usageMetadata || value?.usage || {};
+  const usage = value?.usageMetadata || value?.usage_metadata
+    || value?.response?.usageMetadata || value?.response?.usage_metadata
+    || value?.usage || {};
   const fields = {
-    input_tokens: usage.promptTokenCount ?? usage.inputTokens ?? usage.input_tokens,
-    output_tokens: usage.candidatesTokenCount ?? usage.outputTokens ?? usage.output_tokens,
-    total_tokens: usage.totalTokenCount ?? usage.totalTokens ?? usage.total_tokens,
-    thinking_tokens: usage.thoughtsTokenCount ?? usage.thinkingTokens,
-    cache_read_tokens: usage.cachedContentTokenCount ?? usage.cacheReadTokens ?? usage.cache_read_tokens
+    input_tokens: usage.promptTokenCount ?? usage.prompt_token_count ?? usage.inputTokens ?? usage.input_tokens,
+    output_tokens: usage.candidatesTokenCount ?? usage.candidates_token_count ?? usage.outputTokens ?? usage.output_tokens,
+    total_tokens: usage.totalTokenCount ?? usage.total_token_count ?? usage.totalTokens ?? usage.total_tokens,
+    thinking_tokens: usage.thoughtsTokenCount ?? usage.thoughts_token_count ?? usage.thinkingTokens ?? usage.thinking_tokens,
+    cache_read_tokens: usage.cachedContentTokenCount ?? usage.cached_content_token_count ?? usage.cacheReadTokens ?? usage.cache_read_tokens
   };
   // Streaming usage is a cumulative snapshot, but each snapshot may omit fields.
   // Missing cache/thought counters must not erase an earlier reported value;
@@ -610,8 +636,12 @@ async function consumeUpstreamValue(value, state, onDelta, onThinkingDelta, resp
   if (reason) state.finishReason = reason;
   if (root.promptFeedback?.blockReason) state.promptBlockReason = root.promptFeedback.blockReason;
   const parts = partsFrom(value);
-  state.receivedContent ||= parts.some(part => part.text || part.thoughtSignature || part.functionCall || part.function_call);
+  state.receivedContent ||= parts.some(part => !isServerSideToolPart(part)
+    && (part.text || part.thoughtSignature || part.functionCall || part.function_call));
   for (const part of parts) {
+    // Isolate server-side toolCall/toolResponse thought signatures from client
+    // functionCall replay queuing, matching, and text signature capture (#9372).
+    if (isServerSideToolPart(part)) continue;
     if (typeof part.text === 'string') {
       if (part.thought) {
         state.thinking = (state.thinking || '') + part.text;
@@ -741,10 +771,17 @@ class DirectAntigravityProvider {
     const unifiedMeta = {
       oauthClient: firstString(this.oauthClientOverride, local.oauthClient, account.oauthClient, this.fileAuth.oauthClient, this.fileAuth.oauth_client),
       unified: local.unified === true || account.unified === true || this.fileAuth.unified === true,
-      clientId: firstString(local.clientId, account.clientId, this.fileAuth.clientId, this.fileAuth.client_id)
+      clientId: firstString(local.clientId, account.clientId, this.fileAuth.clientId, this.fileAuth.client_id),
+      accountTrack: firstString(this.accountTrackOverride, local.accountTrack, account.accountTrack, this.fileAuth.accountTrack, this.fileAuth.account_track),
+      aicodeScopeGranted: this.aicodeScopeGrantedOverride ?? local.aicodeScopeGranted ?? account.aicodeScopeGranted ?? this.fileAuth.aicodeScopeGranted ?? this.fileAuth.aicode_scope_granted
     };
     const oauthClient = isUnifiedOAuthAccount(unifiedMeta) ? OAUTH_CLIENT_UNIFIED : (unifiedMeta.oauthClient || 'consumer');
-    return { accessToken, refreshToken, projectId, oauthClient, clientId: unifiedMeta.clientId, expiry: local.expiry || tokenExpiry(this.fileAuth), authMethod: local.authMethod || 'consumer', sourcePath: local.sourcePath || '' };
+    return {
+      accessToken, refreshToken, projectId, oauthClient, clientId: unifiedMeta.clientId,
+      ...(unifiedMeta.accountTrack ? { accountTrack: unifiedMeta.accountTrack } : {}),
+      ...(typeof unifiedMeta.aicodeScopeGranted === 'boolean' ? { aicodeScopeGranted: unifiedMeta.aicodeScopeGranted } : {}),
+      expiry: local.expiry || tokenExpiry(this.fileAuth), authMethod: local.authMethod || 'consumer', sourcePath: local.sourcePath || ''
+    };
   }
 
   accountTrack() {
@@ -759,13 +796,15 @@ class DirectAntigravityProvider {
       'user-agent': this.userAgent,
       ...extra
     };
-    return applyAccountTrackHeader(headers, this.accountTrack(), url);
+    return applyAccountTrackHeader(headers, this.accountTrack(), url, { trustedOrigin: this.baseUrl || '' });
   }
 
   async refreshAccessToken(signal, refreshToken, { scope = '', updateTokens = true } = {}) {
     if (!refreshToken) throw new DirectProviderError('缺少 Antigravity refresh token。', { code: 'direct_refresh_token_missing', status: 401 });
     const auth = this.loadAuth();
     const isUnified = isUnifiedOAuthAccount(auth);
+    const explicitScope = String(scope || '').trim();
+    const initialScope = explicitScope || (isUnified ? unifiedRefreshScopeFor(auth) : '');
     let candidates = this.localAuth?.clientCredentials?.length
       ? this.localAuth.clientCredentials
       : discoverClientCredentials();
@@ -784,10 +823,11 @@ class DirectAntigravityProvider {
     }
     if (!candidates.length) throw new DirectProviderError('无法从本地 agy 安装中发现 OAuth 客户端配置。', { code: 'direct_client_credentials_missing', status: 401 });
     let lastStatus = 401;
-    for (const candidate of candidates) {
+    const postToken = async (candidate, reqScope) => {
       const params = { client_id: candidate.clientId, client_secret: candidate.clientSecret, grant_type: 'refresh_token', refresh_token: refreshToken };
-      if (String(scope || '').trim()) params.scope = String(scope).trim();
+      if (reqScope) params.scope = reqScope;
       const form = new URLSearchParams(params);
+      form.sort();
       let response;
       try {
         response = await this.fetchImpl(TOKEN_ENDPOINT, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: form, signal });
@@ -795,14 +835,29 @@ class DirectAntigravityProvider {
         throw new DirectProviderError('Antigravity OAuth token 刷新请求失败。', { code: 'direct_refresh_failed', status: 502, cause: error });
       }
       const text = await readBody(response);
-      lastStatus = response.status;
       let body = {};
       try { body = JSON.parse(text || '{}'); } catch { /* try the next embedded client */ }
+      return { response, text, body };
+    };
+    for (const candidate of candidates) {
+      let requestedScope = initialScope;
+      let { response, text, body } = await postToken(candidate, requestedScope);
+      let fellBackToBusiness = false;
+      if (!response.ok && isUnified && !explicitScope && hasAICodeScope(requestedScope) && isUnifiedOAuthScopeRefusal(response.status, text)) {
+        requestedScope = UNIFIED_BUSINESS_SCOPES.join(' ');
+        fellBackToBusiness = true;
+        ({ response, text, body } = await postToken(candidate, requestedScope));
+      }
+      lastStatus = response.status;
       const accessToken = String(body.access_token || body.accessToken || '').trim();
       if (response.ok && accessToken) {
         if (updateTokens) {
           this.accessToken = accessToken;
           this.refreshToken = String(body.refresh_token || refreshToken).trim();
+          if (fellBackToBusiness) {
+            this.accountTrackOverride = ACCOUNT_TRACK_BUSINESS;
+            this.aicodeScopeGrantedOverride = false;
+          }
         }
         return accessToken;
       }
@@ -1413,6 +1468,11 @@ class DirectAntigravityProvider {
         }
         finally { if (candidate.status === 429) rateLimit = observe429(candidate, text); }
         const detail = upstreamErrorMessage(text);
+        if (isReplayInvalidationError(candidate.status, text)) {
+          if (invalidateSessionReplayEntries(nativeState, native.context?.sourceContents)) {
+            checkpoint();
+          }
+        }
         const rejected = candidate.status === 429;
         const accountRateLimit = rejected ? hasAccountRateLimitEvidence(upstreamError(text)) : undefined;
         const headerWaitMs = rejected ? retryAfterMs(candidate, 0, 0) : 0;
@@ -1519,17 +1579,19 @@ class DirectAntigravityProvider {
       try {
       while (true) {
         const { done, value } = await reader.read();
-        if (done) { buffer += decoder.decode(); break; }
-        buffer += decoder.decode(value, { stream: true });
+        // Flush trailing decoder bytes and the final unterminated line on clean
+        // EOF so final text, usage, and finishReason are never lost (#440).
+        // Abnormal read errors throw out of reader.read() before done=true,
+        // preserving nativeEventBoundary read-error recovery semantics.
+        buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
         const lines = buffer.split(/\r?\n/);
-        buffer = lines.pop() || '';
+        buffer = done ? '' : (lines.pop() || '');
         for (const line of lines) {
           await consumeLine(line);
         }
+        if (done) break;
       }
-      // Other profiles retain their existing clean-EOF compatibility. This
-      // does not extend high-profile read-error recovery or EOF tool dispatch.
-      if (!nativeEventBoundary) { if (buffer) await consumeLine(buffer); await consumeEvent(); }
+      await consumeEvent();
       } finally {
         // Release the upstream body on parser errors and downstream cancellation.
         await reader.cancel().catch(() => {});
@@ -1783,9 +1845,12 @@ module.exports = { cleanToolSchema,
   DirectProviderError,
   IMAGE_MODEL,
   MODEL_SLUG,
+  allowsDummyThoughtSignature,
   buildDirectRequest,
   buildDirectRequestAsync,
+  ensureToolSignatures,
   foldCommentaryBetweenCallAndResponse,
   stripCrossFamilyThoughtSignatures,
-  stableSessionId
+  stableSessionId,
+  usageFrom
 };

@@ -5,7 +5,7 @@ const { GatewayError } = require('./gateway-error');
 const { isDeepStrictEqual } = require('node:util');
 const { deliveryText, imageArtifact, imageArtifacts } = require('./artifacts');
 const { mediaPartFromBlock, mediaParts } = require('./multimedia');
-const { compileSchema, validateSchema, compileSchemaAsync, validateSchemaAsync } = require('./schema-contract');
+const { compileSchema, validateSchema, compileSchemaAsync, validateSchemaAsync, assertToolSchemaDepth } = require('./schema-contract');
 const { runSync, runAsync } = require('./schema-steps');
 const { hasToolResultHistory, pendingToolCallsFromHistory } = require('./tool-history');
 const { anthropicSystemBlockEvidence } = require('./client-identity');
@@ -326,6 +326,9 @@ function* normalizeToolsSteps(tools, protocol, compiler = compileSchema) {
   if (!Array.isArray(tools)) {
     throw new GatewayError('tools 必须是工具声明数组。', { code: 'invalid_tool_declaration', status: 400 });
   }
+  // Reject pathologically deep tool definitions (>128 levels) up front with
+  // HTTP 400 before doing any schema cleaning or compilation (GHSA-vwm6-8793-8hhc).
+  assertToolSchemaDepth(tools);
   const declarations = protocol === 'responses' ? tools.flatMap(tool => {
     if (tool?.type !== 'namespace') return [tool];
     if (typeof tool.name !== 'string' || !tool.name.trim() || !Array.isArray(tool.tools)) {

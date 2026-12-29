@@ -9,10 +9,16 @@ const {
   configuredUnifiedCredentials,
   configuredUnifiedClientId,
   AICODE_SCOPE,
+  UNIFIED_BUSINESS_SCOPES,
   OAUTH_CLIENT_CONSUMER,
   OAUTH_CLIENT_UNIFIED,
+  ACCOUNT_TRACK_BUSINESS,
   isUnifiedOAuthAccount,
-  normalizeOAuthClient
+  normalizeOAuthClient,
+  normalizeAccountTrack,
+  unifiedRefreshScopeFor,
+  hasAICodeScope,
+  isUnifiedOAuthScopeRefusal
 } = require('./oauth-clients');
 
 const TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
@@ -66,6 +72,8 @@ function normalizeRecord(raw, sourcePath) {
   const oauthClient = isUnifiedOAuthAccount(meta)
     ? OAUTH_CLIENT_UNIFIED
     : (normalizeOAuthClient(meta.oauthClient) || OAUTH_CLIENT_CONSUMER);
+  const accountTrack = normalizeAccountTrack(raw.accountTrack ?? raw.account_track ?? token.accountTrack ?? token.account_track);
+  const rawAicodeGranted = raw.aicodeScopeGranted ?? raw.aicode_scope_granted ?? token.aicodeScopeGranted ?? token.aicode_scope_granted;
   return {
     accessToken,
     refreshToken,
@@ -73,6 +81,8 @@ function normalizeRecord(raw, sourcePath) {
     projectId: firstString(raw.project_id, raw.projectId, token.project_id, token.projectId),
     authMethod: firstString(raw.auth_method, raw.authMethod) || 'consumer',
     ...(oauthClient === OAUTH_CLIENT_UNIFIED ? { oauthClient } : {}),
+    ...(accountTrack ? { accountTrack } : {}),
+    ...(typeof rawAicodeGranted === 'boolean' ? { aicodeScopeGranted: rawAicodeGranted } : {}),
     ...(meta.clientId ? { clientId: meta.clientId } : {}),
     sourcePath
   };
@@ -368,11 +378,21 @@ class LocalAgyAuthProvider {
     if (!refreshToken) throw new LocalAgyAuthError('本地 agy 登录态缺少 refresh token。', { code: 'local_agy_refresh_missing' });
     const candidates = this.refreshCandidates(oauthClient);
     if (!candidates.length) throw new LocalAgyAuthError('无法从本地 agy 安装中发现 OAuth 客户端配置。', { code: 'local_agy_client_credentials_missing' });
+    const previous = this.last || this.load() || {};
+    const effectiveMeta = {
+      oauthClient: oauthClient || previous.oauthClient,
+      clientId: previous.clientId,
+      accountTrack: previous.accountTrack,
+      aicodeScopeGranted: previous.aicodeScopeGranted
+    };
+    const isUnified = isUnifiedOAuthAccount(effectiveMeta);
+    const explicitScope = String(scope || '').trim();
+    const initialScope = explicitScope || (isUnified ? unifiedRefreshScopeFor(effectiveMeta) : '');
     let lastStatus = 401;
     let lastDetails = '';
-    for (const candidate of candidates) {
+    const postToken = async (candidate, reqScope) => {
       const params = { client_id: candidate.clientId, client_secret: candidate.clientSecret, grant_type: 'refresh_token', refresh_token: refreshToken };
-      if (String(scope || '').trim()) params.scope = String(scope).trim();
+      if (reqScope) params.scope = reqScope;
       const form = new URLSearchParams(params);
       form.sort();
       let response;
@@ -382,20 +402,33 @@ class LocalAgyAuthProvider {
         throw new LocalAgyAuthError('本地 agy 登录态刷新请求失败。', { code: 'local_agy_refresh_failed', status: 502, cause });
       }
       const text = await response.text();
-      lastStatus = response.status;
       let body = {};
       try { body = JSON.parse(text); } catch { /* try the next embedded client */ }
+      return { response, text, body };
+    };
+    for (const candidate of candidates) {
+      let requestedScope = initialScope;
+      let { response, text, body } = await postToken(candidate, requestedScope);
+      let fellBackToBusiness = false;
+      if (!response.ok && isUnified && !explicitScope && hasAICodeScope(requestedScope) && isUnifiedOAuthScopeRefusal(response.status, text)) {
+        requestedScope = UNIFIED_BUSINESS_SCOPES.join(' ');
+        fellBackToBusiness = true;
+        ({ response, text, body } = await postToken(candidate, requestedScope));
+      }
+      lastStatus = response.status;
       lastDetails = firstString(body.error_description, body.error);
       const accessToken = firstString(body.access_token, body.accessToken);
       if (response.ok && accessToken) {
-        const previous = this.last || this.load() || {};
         const unifiedId = configuredUnifiedClientId();
+        const grantedScope = firstString(body.scope) || requestedScope;
         const nextRecord = {
           ...previous,
           accessToken,
           refreshToken: firstString(body.refresh_token, refreshToken),
           expiry: body.expires_in ? new Date(Date.now() + Number(body.expires_in) * 1000) : null,
-          ...(unifiedId && candidate.clientId === unifiedId ? { oauthClient: OAUTH_CLIENT_UNIFIED } : {})
+          ...(grantedScope ? { scope: grantedScope } : {}),
+          ...(unifiedId && candidate.clientId === unifiedId ? { oauthClient: OAUTH_CLIENT_UNIFIED } : {}),
+          ...(fellBackToBusiness ? { accountTrack: ACCOUNT_TRACK_BUSINESS, aicodeScopeGranted: false } : {})
         };
         if (updateLast) {
           this.last = nextRecord;

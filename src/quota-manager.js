@@ -213,7 +213,7 @@ async function fetchJson(provider, token, path, body) {
           accept: '*/*',
           'content-type': 'application/json',
           'user-agent': provider.userAgent
-        }, provider.accountTrack?.() || '', targetUrl);
+        }, provider.accountTrack?.() || '', targetUrl, { trustedOrigin: provider.baseUrl || '' });
       const response = await provider.fetchImpl(targetUrl, {
         method: 'POST', signal: AbortSignal.timeout(30_000),
         headers,

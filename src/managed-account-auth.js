@@ -33,6 +33,8 @@ function authRecord(account) {
     projectId: account.projectId || '',
     authMethod: account.authMethod || 'consumer',
     oauthClient: oauthClientFor(account),
+    ...(account.accountTrack ? { accountTrack: account.accountTrack } : {}),
+    ...(typeof account.aicodeScopeGranted === 'boolean' ? { aicodeScopeGranted: account.aicodeScopeGranted } : {}),
     ...(account.clientId ? { clientId: account.clientId } : {}),
     // This identifier is local-only. Do not migrate unbound legacy state: its
     // contents cannot prove which Google identity originally produced it.
@@ -105,7 +107,9 @@ class ManagedAccountAuthProvider {
         expiresAt: record.expiry instanceof Date ? record.expiry.toISOString() : '',
         projectId: record.projectId || this.account.projectId,
         authMethod: record.authMethod || this.account.authMethod,
-        oauthClient: record.oauthClient === OAUTH_CLIENT_UNIFIED ? OAUTH_CLIENT_UNIFIED : oauthClientFor(this.account)
+        oauthClient: record.oauthClient === OAUTH_CLIENT_UNIFIED ? OAUTH_CLIENT_UNIFIED : oauthClientFor(this.account),
+        ...(record.accountTrack ? { accountTrack: record.accountTrack } : {}),
+        ...(typeof record.aicodeScopeGranted === 'boolean' ? { aicodeScopeGranted: record.aicodeScopeGranted } : {})
       });
       if (!saved) {
         this.disabled = true;

@@ -8,13 +8,19 @@ const { execFile } = require('node:child_process');
 const { discoverClientCredentials } = require('./local-agy-auth');
 const {
   FLEXIBLE_API_SCOPE,
+  UNIFIED_CONSUMER_SCOPES,
+  UNIFIED_BUSINESS_SCOPES,
   OAUTH_CLIENT_CONSUMER,
   OAUTH_CLIENT_UNIFIED,
   ACCOUNT_TRACK_CONSUMER,
+  ACCOUNT_TRACK_BUSINESS,
   configuredLegacyClientId,
   configuredUnifiedCredentials,
   configuredUnifiedClientId,
   normalizeOAuthClient,
+  hasAICodeScope,
+  isUnifiedOAuthScopeRefusal,
+  validateDynamicOnboardingOrigin,
   applyAccountTrackHeader,
   hasRequiredAntigravityScopes
 } = require('./oauth-clients');
@@ -75,7 +81,12 @@ async function responseJson(response, label) {
   const text = await response.text();
   let body;
   try { body = JSON.parse(text || '{}'); } catch { throw new Error(`${label}返回了无效 JSON。`); }
-  if (!response.ok) throw new Error(`${label}失败：${firstString(body.error_description, body.error?.message, body.error, body.message) || `HTTP ${response.status}`}`);
+  if (!response.ok) {
+    const err = new Error(`${label}失败：${firstString(body.error_description, body.error?.message, body.error, body.message) || `HTTP ${response.status}`}`);
+    err.status = response.status;
+    err.body = text;
+    throw err;
+  }
   return body;
 }
 
@@ -91,14 +102,15 @@ function defaultTierId(body) {
   return firstString(selected?.id, body?.currentTier?.id) || 'free-tier';
 }
 
-function operationUrl(name) {
+function operationUrl(name, baseUrl = API_BASE_URL) {
   // The observed operation name is relative, e.g. operations/<id>. Never
   // turn an upstream-controlled string into an arbitrary credentialed URL.
   const value = firstString(name);
   if (!/^operations\/[A-Za-z0-9_~-][A-Za-z0-9._~-]*$/.test(value)) {
     throw new Error('Antigravity 初始化没有返回可识别的 operation 标识。');
   }
-  return `${API_BASE_URL}/v1internal/${value}`;
+  const origin = String(baseUrl || API_BASE_URL).replace(/\/$/, '');
+  return `${origin}/v1internal/${value}`;
 }
 
 function wait(milliseconds, signal) {
@@ -235,13 +247,16 @@ class OAuthFlow {
     return true;
   }
 
-  async _refreshUnifiedBroadToken(refreshToken, credential, signal) {
-    const form = new URLSearchParams({
+  async _refreshUnifiedBroadToken(refreshToken, credential, signal, scope = UNIFIED_CONSUMER_SCOPES.join(' ')) {
+    const params = {
       client_id: credential.clientId,
       client_secret: credential.clientSecret,
       grant_type: 'refresh_token',
       refresh_token: refreshToken
-    });
+    };
+    const trimmedScope = firstString(scope);
+    if (trimmedScope) params.scope = trimmedScope;
+    const form = new URLSearchParams(params);
     form.sort();
     const response = await this.fetchImpl(TOKEN_ENDPOINT, {
       method: 'POST', signal,
@@ -253,7 +268,8 @@ class OAuthFlow {
 
   async _exchange(code, redirectUri, credentials, signal, codeVerifier, { oauthClient = OAUTH_CLIENT_CONSUMER } = {}) {
     const isUnified = oauthClient === OAUTH_CLIENT_UNIFIED;
-    const accountTrack = isUnified ? ACCOUNT_TRACK_CONSUMER : '';
+    let accountTrack = isUnified ? ACCOUNT_TRACK_CONSUMER : '';
+    let aicodeScopeGranted;
     let token;
     let tokenCredential;
     let lastError;
@@ -279,18 +295,35 @@ class OAuthFlow {
     if (!accessToken || !refreshToken) throw new Error('OAuth 未返回完整的 access token 和 refresh token。');
 
     // Unified OAuth with flexible-api may return a narrow initial scope
-    // (e.g. flexible-api or openid/email only). Perform a broad refresh with
-    // UnifiedClientID/UnifiedClientSecret to obtain full discovery scopes.
+    // (e.g. flexible-api or openid/email only). Explicitly request the 6-scope
+    // consumer set and automatically fall back to the 5-scope business set
+    // (omitting auth/aicode) on any of Google's 8 scope/policy refusal codes.
     if (isUnified && !hasRequiredAntigravityScopes(grantedScope)) {
-      const refreshed = await this._refreshUnifiedBroadToken(refreshToken, tokenCredential, signal);
+      let requestedScope = UNIFIED_CONSUMER_SCOPES.join(' ');
+      let refreshed;
+      try {
+        refreshed = await this._refreshUnifiedBroadToken(refreshToken, tokenCredential, signal, requestedScope);
+      } catch (error) {
+        if (isUnifiedOAuthScopeRefusal(error?.status, error?.body)) {
+          requestedScope = UNIFIED_BUSINESS_SCOPES.join(' ');
+          refreshed = await this._refreshUnifiedBroadToken(refreshToken, tokenCredential, signal, requestedScope);
+        } else {
+          throw error;
+        }
+      }
       const refreshedAccess = firstString(refreshed.access_token, refreshed.accessToken);
       if (!refreshedAccess) throw new Error('OAuth Unified 宽作用域刷新未返回 access token。');
       accessToken = refreshedAccess;
       const rotatedRefresh = firstString(refreshed.refresh_token, refreshed.refreshToken);
       if (rotatedRefresh) refreshToken = rotatedRefresh;
       if (Number(refreshed.expires_in) > 0) expiresIn = refreshed.expires_in;
-      const refreshedScope = firstString(refreshed.scope);
-      if (refreshedScope) grantedScope = refreshedScope;
+      // Per RFC 6749 §5.1, an omitted scope in an HTTP 200 response to an
+      // explicit scoped grant equals the requested scope set.
+      grantedScope = firstString(refreshed.scope) || requestedScope;
+    }
+    if (isUnified && grantedScope) {
+      aicodeScopeGranted = hasAICodeScope(grantedScope);
+      if (!aicodeScopeGranted) accountTrack = ACCOUNT_TRACK_BUSINESS;
     }
 
     const userResponse = await this.fetchImpl(USERINFO_ENDPOINT, {
@@ -329,7 +362,9 @@ class OAuthFlow {
       }
     }
     if (!projectId && loadBody) {
-      projectId = await this._onboard(accessToken, defaultTierId(loadBody), signal, accountTrack);
+      const dynamicOrigin = validateDynamicOnboardingOrigin(firstString(loadBody?.endpointUrl, loadBody?.endpoint_url));
+      const onboardBaseUrl = dynamicOrigin || API_BASE_URL;
+      projectId = await this._onboard(accessToken, defaultTierId(loadBody), signal, accountTrack, onboardBaseUrl);
       if (!projectId) projectId = await this._pollProject(accessToken, signal, accountTrack);
     }
     if (!projectId) {
@@ -340,20 +375,25 @@ class OAuthFlow {
       clientId: tokenCredential.clientId,
       clientSecret: tokenCredential.clientSecret,
       oauthClient: isUnified ? OAUTH_CLIENT_UNIFIED : OAUTH_CLIENT_CONSUMER,
+      ...(accountTrack ? { accountTrack } : {}),
+      ...(typeof aicodeScopeGranted === 'boolean' ? { aicodeScopeGranted } : {}),
       ...(grantedScope ? { scope: grantedScope } : {}),
       expiresAt: expiresIn ? new Date(Date.now() + Number(expiresIn) * 1000).toISOString() : '',
       authMethod: 'consumer', source: 'manual-oauth', enabled: true, weight: 1
     };
   }
 
-  async _onboard(accessToken, tierId, signal, accountTrack = '') {
+  async _onboard(accessToken, tierId, signal, accountTrack = '', baseUrl = API_BASE_URL) {
+    const trustedOrigin = validateDynamicOnboardingOrigin(baseUrl) || API_BASE_URL;
+    const onboardUrl = `${trustedOrigin}/v1internal:onboardUser`;
     const headers = applyAccountTrackHeader(
       { authorization: `Bearer ${accessToken}`, 'user-agent': cliUserAgent() },
       accountTrack,
-      ONBOARD_USER_ENDPOINT
+      onboardUrl,
+      { trustedOrigin }
     );
     signal?.throwIfAborted();
-    const response = await this.fetchImpl(ONBOARD_USER_ENDPOINT, {
+    const response = await this.fetchImpl(onboardUrl, {
       method: 'POST', signal,
       headers: { ...headers, 'content-type': 'application/json' },
       body: JSON.stringify({ tierId, metadata: { ideType: 'ANTIGRAVITY' } })
@@ -369,10 +409,16 @@ class OAuthFlow {
         // Confirm the project through loadCodeAssist if the response omits it.
         return extractProject(body?.response);
       }
-      const target = operationUrl(name);
+      const target = operationUrl(name, trustedOrigin);
       if (attempt === attempts) break;
       await wait(this.onboardPollMs, signal);
-      const poll = await this.fetchImpl(target, { method: 'GET', headers, signal });
+      const pollHeaders = applyAccountTrackHeader(
+        { authorization: `Bearer ${accessToken}`, 'user-agent': cliUserAgent() },
+        accountTrack,
+        target,
+        { trustedOrigin }
+      );
+      const poll = await this.fetchImpl(target, { method: 'GET', headers: pollHeaders, signal });
       body = await responseJson(poll, 'Antigravity 初始化进度查询');
       name = firstString(body?.name, name);
     }

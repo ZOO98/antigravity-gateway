@@ -10,6 +10,7 @@ const path = require('node:path');
 const {
   FLEXIBLE_API_SCOPE,
   AICODE_SCOPE,
+  UNIFIED_CONSUMER_SCOPES,
   ACCOUNT_TRACK_HEADER,
   ACCOUNT_TRACK_CONSUMER,
   isUnifiedOAuthAccount,
@@ -98,10 +99,10 @@ test('OAuthFlow unified mode uses flexible-api + PKCE S256, broad-refresh fallba
           scope: FLEXIBLE_API_SCOPE
         }), { status: 200 });
       }
-      // Second call must be automatic broad refresh (no scope param)
+      // Second call must be automatic broad refresh with explicit consumer scopes (CLIProxyAPI #9280)
       assert.equal(form.get('grant_type'), 'refresh_token');
       assert.equal(form.get('refresh_token'), 'unified-refresh');
-      assert.equal(form.get('scope'), null);
+      assert.equal(form.get('scope'), UNIFIED_CONSUMER_SCOPES.join(' '));
       return new Response(JSON.stringify({
         access_token: 'broad-access',
         expires_in: 3600,

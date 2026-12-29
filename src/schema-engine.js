@@ -7,6 +7,7 @@ const addFormats = require('ajv-formats');
 
 const MAX_SCHEMA_BYTES = 1024 * 1024;
 const MAX_SCHEMA_DEPTH = 64;
+const MAX_TOOL_DEFINITION_DEPTH = 128;
 const MAX_REF_EXPANSION_NODES = 10_000;
 const CACHE_CAPACITY = 256;
 const CACHE_BYTES = 8 * 1024 * 1024;
@@ -22,12 +23,42 @@ class SchemaContractError extends Error {
   }
 }
 
-function assertSchemaDepth(value, depth = 0) {
-  if (depth > MAX_SCHEMA_DEPTH) throw new SchemaContractError('JSON Schema 嵌套超过支持深度。');
+// Walk iteratively so adversarial ultra-deep payloads can never exhaust the
+// JS call stack before hitting the depth cap (GHSA-vwm6-8793-8hhc).
+function assertSchemaDepth(value, maxDepth = MAX_SCHEMA_DEPTH) {
   if (!value || typeof value !== 'object') return;
-  // Limit the entire JSON structure, including const/enum/default data, even
-  // when the root explicitly declares its dialect.
-  for (const child of Object.values(value)) assertSchemaDepth(child, depth + 1);
+  const stack = [[value, 0]];
+  while (stack.length > 0) {
+    const [node, depth] = stack.pop();
+    if (depth > maxDepth) throw new SchemaContractError('JSON Schema 嵌套超过支持深度。');
+    if (!node || typeof node !== 'object') continue;
+    // Limit the entire JSON structure, including const/enum/default data, even
+    // when the root explicitly declares its dialect.
+    for (const child of Object.values(node)) {
+      if (child && typeof child === 'object') stack.push([child, depth + 1]);
+      else if (depth + 1 > maxDepth) throw new SchemaContractError('JSON Schema 嵌套超过支持深度。');
+    }
+  }
+}
+
+// Cap raw tool definition nesting depth at 128 levels up front (400 error,
+// GHSA-vwm6-8793-8hhc / antigravity-claude-proxy d208770).
+function assertToolSchemaDepth(tools, maxDepth = MAX_TOOL_DEFINITION_DEPTH) {
+  if (!Array.isArray(tools)) return;
+  for (let index = 0; index < tools.length; index += 1) {
+    const tool = tools[index];
+    if (!tool || typeof tool !== 'object') continue;
+    const stack = [[tool, 0]];
+    while (stack.length > 0) {
+      const [node, depth] = stack.pop();
+      if (depth > maxDepth) {
+        throw new SchemaContractError(`tools[${index}] 嵌套深度超过 ${maxDepth} 层上限。`);
+      }
+      for (const value of Object.values(node)) {
+        if (value && typeof value === 'object') stack.push([value, depth + 1]);
+      }
+    }
+  }
 }
 
 function resolveLocalJsonPointer(root, ref) {
@@ -216,5 +247,5 @@ function validateSchema(value, schema) {
 }
 
 module.exports = { compileSchema, validateSchema, SchemaContractError,
-  assertSchemaRefExpansionBudget, resolveLocalJsonPointer,
-  MAX_SCHEMA_BYTES, MAX_SCHEMA_DEPTH, MAX_REF_EXPANSION_NODES };
+  assertSchemaDepth, assertToolSchemaDepth, assertSchemaRefExpansionBudget, resolveLocalJsonPointer,
+  MAX_SCHEMA_BYTES, MAX_SCHEMA_DEPTH, MAX_TOOL_DEFINITION_DEPTH, MAX_REF_EXPANSION_NODES };

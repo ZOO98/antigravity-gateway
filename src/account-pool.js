@@ -134,6 +134,41 @@ function fallbackEligible(error) {
   return /RESOURCE_EXHAUSTED|exhausted|quota|rate.?limit|no (?:available |usable )?account|model.?busy/i.test(String(error.message || ''));
 }
 
+// Align existing numeric resets_at / resets_in_seconds JSON fields in an
+// upstream 429 error body with the pool's earliest recovering account deadline
+// (CLIProxyAPI #9365 / a0d7e29).
+function reconcilePoolCooldownDetails(details, deadlineMs, nowMs = Date.now()) {
+  if (typeof details !== 'string' || !details.trim() || !Number.isFinite(deadlineMs) || deadlineMs <= 0) {
+    return details;
+  }
+  let parsed;
+  try { parsed = JSON.parse(details); } catch { return details; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return details;
+  const resetsAt = Math.ceil(deadlineMs / 1000);
+  const resetsInSeconds = Math.max(0, Math.ceil((deadlineMs - nowMs) / 1000));
+  let changed = false;
+  const rewrite = (container) => {
+    if (!container || typeof container !== 'object' || Array.isArray(container)) return;
+    if (typeof container.resets_at === 'number' && Number.isFinite(container.resets_at)) {
+      container.resets_at = resetsAt;
+      changed = true;
+    }
+    if (typeof container.resets_in_seconds === 'number' && Number.isFinite(container.resets_in_seconds)) {
+      container.resets_in_seconds = resetsInSeconds;
+      changed = true;
+    }
+  };
+  const rootType = String(parsed.type || parsed.error_type || '').trim().toLowerCase();
+  const rootCode = String(parsed.code || '').trim().toLowerCase();
+  if (rootType === 'usage_limit_reached' || rootCode === 'usage_limit_reached' || rootCode === 'subscription_sharing_usage_limit_exceeded') {
+    rewrite(parsed);
+  }
+  if (parsed.error && typeof parsed.error === 'object') rewrite(parsed.error);
+  if (parsed.body?.error && typeof parsed.body.error === 'object') rewrite(parsed.body.error);
+  if (parsed.response?.error && typeof parsed.response.error === 'object') rewrite(parsed.response.error);
+  return changed ? JSON.stringify(parsed) : details;
+}
+
 class AccountPool {
   constructor({ store, fallbackProvider, usageStore, agyPath = '', fetchImpl = nativeCloudCodeFetch, providerFactory, fsImpl = fs, stateFile = '', now = () => Date.now(), proxyManager, diagnosticReporter, directoryGuard = null, capacityWaitBudget = waitBudget } = {}) {
     this.store = store;
@@ -464,6 +499,7 @@ class AccountPool {
       code: 'account_pool_unavailable', status: 429, retryAfterMs: remainingMs
     });
     error.localCooldownMs = remainingMs;
+    if (remainingMs > 0) error.poolCooldownDeadlineMs = now + remainingMs;
     const original = modelCooldown?.retry;
     if (retry?.id && original?.id === retry.id && original.scope === retry.scope()) {
       error.firstUpstream429 = original.firstUpstream429;
@@ -493,9 +529,22 @@ class AccountPool {
   }
 
   describeRateLimit(error, remainingMs, cooldown, retry) {
-    error.localCooldownMs = remainingMs;
-    error.retryAfterMs = Math.max(Number(error.retryAfterMs) || 0, remainingMs);
-    if (retry && cooldown?.until > this.now() && error.firstUpstream429) {
+    const now = this.now();
+    const poolRemainingMs = Number.isFinite(remainingMs) && remainingMs > 0 ? remainingMs : 0;
+    error.localCooldownMs = poolRemainingMs;
+    // Align terminal pool-wide 429 cooldown Retry-After / resets_in_seconds /
+    // resets_at with the earliest recovering account deadline in the pool, not
+    // the last failing account's longer cooldown (CLIProxyAPI #9365).
+    if (poolRemainingMs > 0) {
+      error.retryAfterMs = poolRemainingMs;
+      error.poolCooldownDeadlineMs = now + poolRemainingMs;
+      if (error.details) {
+        error.details = reconcilePoolCooldownDetails(error.details, error.poolCooldownDeadlineMs, now);
+      }
+    } else {
+      error.retryAfterMs = Math.max(Number(error.retryAfterMs) || 0, 0);
+    }
+    if (retry && cooldown?.until > now && error.firstUpstream429) {
       cooldown.retry = {
         id: crypto.randomUUID(), scope: retry.scope(), firstUpstream429: error.firstUpstream429
       };
@@ -1377,4 +1426,4 @@ class AccountPool {
   }
 }
 
-module.exports = { AccountPool, SESSION_TTL_MS, accountHealth, geminiWeeklyPressure, durationMs, errorCategory, retryDelay, tierPolicyForModel, isTosHealthEntry };
+module.exports = { AccountPool, SESSION_TTL_MS, accountHealth, geminiWeeklyPressure, durationMs, errorCategory, reconcilePoolCooldownDetails, retryDelay, tierPolicyForModel, isTosHealthEntry };

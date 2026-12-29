@@ -23,6 +23,60 @@ function sanitizeClaudeToolId(name) {
   return String(name || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_');
 }
 
+function isServerSideToolPart(part) {
+  if (!part || typeof part !== 'object') return false;
+  return Boolean(
+    (part.toolCall && typeof part.toolCall === 'object')
+    || (part.tool_call && typeof part.tool_call === 'object')
+    || (part.toolResponse && typeof part.toolResponse === 'object')
+    || (part.tool_response && typeof part.tool_response === 'object')
+  );
+}
+
+// Invalidate cached replay entries on upstream HTTP 400 signature or tool-type
+// mismatch errors (CLIProxyAPI #9372).
+function isReplayInvalidationError(status, bodyText) {
+  if (Number(status) !== 400) return false;
+  const text = String(bodyText || '').toLowerCase();
+  if (!text) return false;
+  return text.includes('thoughtsignature')
+    || text.includes('thought_signature')
+    || text.includes('signature')
+    || text.includes('does not match with tool call context');
+}
+
+function invalidateSessionReplayEntries(state, prefixContents = null) {
+  if (!state || typeof state !== 'object') return false;
+  let removed = false;
+  if (Array.isArray(prefixContents) && prefixContents.length > 0 && state.responses && typeof state.responses === 'object') {
+    let prefix = hash('agy-history-v1');
+    for (const content of prefixContents) {
+      const key = historyKey(prefix, content);
+      prefix = key;
+      if (Object.hasOwn(state.responses, key)) {
+        delete state.responses[key];
+        removed = true;
+      }
+      if (state.projections && Object.hasOwn(state.projections, key)) {
+        delete state.projections[key];
+        removed = true;
+      }
+    }
+  }
+  if (!removed) {
+    if (state.responses && Object.keys(state.responses).length > 0) {
+      state.responses = {};
+      removed = true;
+    }
+    if (state.projections && Object.keys(state.projections).length > 0) {
+      state.projections = {};
+      removed = true;
+    }
+  }
+  if (removed) stateBytesCache.delete(state);
+  return removed;
+}
+
 function isLegacyClaudeFallbackToolId(currentId, toolName) {
   const id = String(currentId || '').trim();
   const prefix = sanitizeClaudeToolId(toolName);
@@ -86,11 +140,13 @@ function canonical(value) {
 
 // Compare the client-visible content, not signatures or gateway-only IDs.
 // A response is restored only at the identical submitted history prefix.
+// Server-side toolCall/toolResponse parts are excluded from replay
+// fingerprinting and signature matching (CLIProxyAPI #9372).
 function contentFingerprint(content) {
   let text = '';
   const parts = [];
   for (const part of content.parts || []) {
-    if (part.thought) continue;
+    if (part.thought || isServerSideToolPart(part)) continue;
     if (typeof part.text === 'string') text += part.text;
     else if (part.functionCall) parts.push({ functionCall: part.functionCall });
     else if (part.functionResponse) parts.push({ functionResponse: part.functionResponse });
@@ -194,8 +250,8 @@ function validState(value, owner, key) {
 }
 
 function preserveProvidedSignatures(restored, submitted) {
-  const source = (submitted.parts || []).filter(p => p.functionCall?.id);
-  const targets = restored.flatMap(c => c.parts || []).filter(p => p.functionCall?.id);
+  const source = (submitted.parts || []).filter(p => !isServerSideToolPart(p) && p.functionCall?.id);
+  const targets = restored.flatMap(c => c.parts || []).filter(p => !isServerSideToolPart(p) && p.functionCall?.id);
   const valid = value => typeof value === 'string' && value.length > 0 && value.length <= 65536
     && Buffer.byteLength(value, 'utf8') <= 65536 && value !== 'skip_thought_signature_validator';
   for (const part of source) {
@@ -231,8 +287,11 @@ function restoreHistory(state, contents, model, { verifiedToolSteps, crossFamily
 
 function recordResponse(state, contents, model, content, now = Date.now()) {
   if (!content.parts?.length) return;
-  const key = historyKey(historyPrefix(contents), content);
-  const record = { model, content: structuredClone(content), at: now };
+  const filteredParts = content.parts.filter((part) => !isServerSideToolPart(part));
+  if (!filteredParts.length) return;
+  const sanitized = { ...content, parts: filteredParts };
+  const key = historyKey(historyPrefix(contents), sanitized);
+  const record = { model, content: structuredClone(sanitized), at: now };
   state.responses[key] = record;
   pruneResponses(state, Buffer.byteLength(JSON.stringify(record)) + key.length + 4);
 }
@@ -576,5 +635,6 @@ class AgySessionStore {
 
 module.exports = { AgySessionStore, canonical, contentFingerprint, historyPrefix, historyKeyFromFingerprint,
   rememberTimelineEntries, recordResponse, restoreHistory, newState, HASH,
+  isServerSideToolPart, isReplayInvalidationError, invalidateSessionReplayEntries,
   sanitizeClaudeToolId, isLegacyClaudeFallbackToolId, canRestoreToolCallReplayIdentity, applyToolCallReplayItem,
   restoreClientProjections, recordClientProjection, recordStreamProjection, recordStreamRecovery, clearStreamRecovery, recordToolStreamError };

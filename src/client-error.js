@@ -37,7 +37,12 @@ function clientError(error) {
   const code = error.code || 'gateway_error';
   const message = publicUpstreamMessage(error) || 'Gateway error';
   const seconds = cooldownSeconds(error);
-  const timing = seconds ? { status: error.status, resets_in_seconds: seconds } : {};
+  const resetsAt = error.status === 429 && Number.isFinite(error.poolCooldownDeadlineMs) && error.poolCooldownDeadlineMs > 0
+    ? Math.ceil(error.poolCooldownDeadlineMs / 1000)
+    : 0;
+  const timing = seconds
+    ? { status: error.status, resets_in_seconds: seconds, ...(resetsAt ? { resets_at: resetsAt } : {}) }
+    : {};
   if (code === 'direct_upstream_error' && isModelCapacityFailure(error.status, error.details)) {
     return { type: 'overloaded_error', code: 'model_capacity_exhausted', message,
       gateway_code: code, upstream_status: 'UNAVAILABLE', upstream_reason: 'MODEL_CAPACITY_EXHAUSTED', ...timing };

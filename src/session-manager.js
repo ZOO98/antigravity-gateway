@@ -8,6 +8,106 @@ const { pendingToolCallsFromHistory, trailingToolResultIds } = require('./tool-h
 
 const DEFAULT_TTL_MS = 60 * 60_000;
 const DEFAULT_CAPACITY = 2000;
+const OFFICIAL_ANTIGRAVITY_TRIPLET_MAX_LINE_SPAN = 20;
+const CANONICAL_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function collectSystemInstructionTextParts(node) {
+  if (typeof node === 'string') return node ? [node] : [];
+  if (Array.isArray(node)) {
+    const parts = [];
+    for (const item of node) {
+      if (typeof item === 'string' && item) parts.push(item);
+      else if (item && typeof item === 'object' && typeof item.text === 'string' && item.text) parts.push(item.text);
+    }
+    return parts;
+  }
+  if (node && typeof node === 'object') {
+    if (Array.isArray(node.parts)) return collectSystemInstructionTextParts(node.parts);
+    if (typeof node.text === 'string' && node.text) return [node.text];
+  }
+  return [];
+}
+
+function extractArtifactBrainUuid(rawPath) {
+  const trimmed = String(rawPath || '').trim().replace(/[\\/]+$/, '');
+  if (!trimmed) return '';
+  const sepIndex = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  if (sepIndex <= 0) return '';
+  const uuid = trimmed.slice(sepIndex + 1);
+  if (uuid.length !== 36 || !CANONICAL_UUID_RE.test(uuid)) return '';
+  const parent = trimmed.slice(0, sepIndex);
+  const parentSep = Math.max(parent.lastIndexOf('/'), parent.lastIndexOf('\\'));
+  const brainSegment = parentSep >= 0 ? parent.slice(parentSep + 1) : '';
+  if (brainSegment.toLowerCase() !== 'brain') return '';
+  return uuid.toLowerCase();
+}
+
+function extractOfficialAntigravityConversationIdFromParts(parts) {
+  if (!Array.isArray(parts) || !parts.length) return '';
+  if (!parts.some((part) => typeof part === 'string' && part.includes('Conversation ID:'))) return '';
+  let appDataLine = -1;
+  let conv = null;
+  let artifact = null;
+  let lastValidUuid = '';
+  let lineNumber = 0;
+
+  for (const part of parts) {
+    if (typeof part !== 'string' || !part) continue;
+    const lines = part.split(/\r\n|\n|\r/);
+    for (const rawLine of lines) {
+      lineNumber += 1;
+      const line = rawLine.trim();
+      if (line.startsWith('App Data Directory:')) {
+        const value = line.slice('App Data Directory:'.length).trim();
+        appDataLine = value ? lineNumber : -1;
+      } else if (line.startsWith('Conversation ID:')) {
+        const value = line.slice('Conversation ID:'.length).trim();
+        conv = value.length === 36 && CANONICAL_UUID_RE.test(value)
+          ? { uuid: value.toLowerCase(), line: lineNumber }
+          : null;
+      } else if (line.startsWith('Artifact Directory Path:')) {
+        const value = line.slice('Artifact Directory Path:'.length).trim();
+        const uuid = extractArtifactBrainUuid(value);
+        artifact = uuid ? { uuid, line: lineNumber } : null;
+      } else {
+        continue;
+      }
+
+      if (appDataLine > 0 && conv && artifact && conv.uuid === artifact.uuid) {
+        const minLine = Math.min(appDataLine, conv.line, artifact.line);
+        const maxLine = Math.max(appDataLine, conv.line, artifact.line);
+        if (maxLine - minLine <= OFFICIAL_ANTIGRAVITY_TRIPLET_MAX_LINE_SPAN) {
+          lastValidUuid = conv.uuid;
+        }
+      }
+    }
+  }
+  return lastValidUuid;
+}
+
+// Extract verified official Antigravity CLI <user_information> triplet from
+// systemInstruction / system_instruction / instructions / system when transport
+// session headers are absent (CLIProxyAPI #9313).
+function extractAntigravitySystemInstructionConversationId(payload = {}, normalized = {}) {
+  const containers = [payload];
+  if (payload?.request && typeof payload.request === 'object' && !Array.isArray(payload.contents)) {
+    containers.push(payload.request);
+  }
+  for (const obj of containers) {
+    if (!obj || typeof obj !== 'object') continue;
+    for (const field of ['systemInstruction', 'system_instruction', 'instructions', 'system']) {
+      if (obj[field] == null) continue;
+      const parts = collectSystemInstructionTextParts(obj[field]);
+      const id = extractOfficialAntigravityConversationIdFromParts(parts);
+      if (id) return id;
+    }
+  }
+  if (typeof normalized?.system === 'string' && normalized.system) {
+    const id = extractOfficialAntigravityConversationIdFromParts([normalized.system]);
+    if (id) return id;
+  }
+  return '';
+}
 
 class SessionIdentityError extends Error {
   constructor(message, code) { super(message); this.name = 'SessionIdentityError'; this.code = code; this.status = 409; }
@@ -52,6 +152,7 @@ function clientIdentity(req, payload = {}) {
 function explicitSessionId(req, payload = {}, { legacy = true, cacheKey = true, thread = true } = {}) {
   const session = firstString(
     header(req, 'x-session-id'),
+    header(req, 'x-http-session-id'),
     header(req, 'x-claude-session-id'),
     header(req, 'x-claude-code-session-id'),
     header(req, 'x-codex-session-id'),
@@ -61,10 +162,15 @@ function explicitSessionId(req, payload = {}, { legacy = true, cacheKey = true, 
     header(req, 'session_id'),
     header(req, 'conversation-id'),
     header(req, 'x-conversation-id'),
+    payload?.labels?.cascade_id,
+    payload?.labels?.conversation_id,
+    payload?.request?.labels?.cascade_id,
+    payload?.request?.labels?.conversation_id,
     payload?.metadata?.session_id,
     payload?.metadata?.conversation_id,
     cacheKey ? payload?.prompt_cache_key : '',
     payload?.session_id,
+    payload?.sessionId,
     payload?.conversation_id,
     // Retained last for clients that historically used these fields as their
     // only stable conversation identifier.
@@ -243,14 +349,16 @@ class SessionManager {
     const routingSession = explicitSessionId(req, payload, { thread: false });
     const parent = explicitParentSessionId(req, payload);
     const explicitAffinity = explicitAffinityId(req, payload);
+    const agySystemUuid = !explicit ? extractAntigravitySystemInstructionConversationId(payload, normalized) : '';
+    const agySystemSession = agySystemUuid ? `agy:${agySystemUuid}` : '';
     const fallback = fallbackSeed(payload, normalized);
     const nativeExplicit = taskProvider ? explicitSessionId(req, payload, { legacy: false, cacheKey: false }) : explicit;
-    const conversationRaw = firstString(nativeExplicit, explicit, fallback);
-    const affinityRaw = firstString(explicitAffinity, parent, routingSession, explicit, fallback);
+    const conversationRaw = firstString(nativeExplicit, explicit, agySystemSession, fallback);
+    const affinityRaw = firstString(explicitAffinity, parent, routingSession, explicit, agySystemSession, fallback);
     const auxiliary = auxiliaryScope(req, normalized, taskProvider);
     const nativeCompaction = detectNativeCompaction(req, normalized);
     const nativeClientProfile = capturedNativeClient(req, normalized);
-    const reliableConversation = Boolean(previous?.sessionId || (taskProvider ? nativeExplicit
+    const reliableConversation = Boolean(previous?.sessionId || agySystemSession || (taskProvider ? nativeExplicit
       : explicitSessionId(req, payload, { legacy: false })));
     let anonymousTask = Boolean(previous?.anonymousTask), owner;
     if (taskProvider && !reliableConversation) {
@@ -274,8 +382,8 @@ class SessionManager {
       ...(auxiliary ? { auxiliaryScope: auxiliary } : {}),
       ...(nativeCompaction ? { nativeCompaction } : {}),
       ...(nativeClientProfile ? { nativeClientProfile } : {}),
-      sessionSource: previous?.sessionId ? 'previous_response' : owner ? 'tool_result' : anonymousTask ? 'anonymous' : explicit ? 'explicit' : 'fallback',
-      affinitySource: previous?.routingKey ? 'previous_response' : explicitAffinity ? 'explicit' : parent ? 'parent' : explicit ? 'conversation' : 'fallback',
+      sessionSource: previous?.sessionId ? 'previous_response' : owner ? 'tool_result' : anonymousTask ? 'anonymous' : explicit ? 'explicit' : agySystemSession ? 'antigravity_system_instruction' : 'fallback',
+      affinitySource: previous?.routingKey ? 'previous_response' : explicitAffinity ? 'explicit' : parent ? 'parent' : explicit ? 'conversation' : agySystemSession ? 'antigravity_system_instruction' : 'fallback',
       // A legacy user identifier or a prompt fingerprint is not evidence of
       // one conversation. Never attach such a caller to saved upstream history.
       reuseConversation: reliableConversation,
@@ -359,6 +467,7 @@ module.exports = {
   explicitClientId,
   explicitParentSessionId,
   explicitSessionId,
+  extractAntigravitySystemInstructionConversationId,
   fallbackSeed,
   responseScope
 };

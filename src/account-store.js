@@ -4,7 +4,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { AccountStoragePermissions } = require('./account-storage-permissions');
-const { isUnifiedOAuthAccount, normalizeOAuthClient, OAUTH_CLIENT_CONSUMER, OAUTH_CLIENT_UNIFIED } = require('./oauth-clients');
+const { isUnifiedOAuthAccount, normalizeOAuthClient, normalizeAccountTrack, OAUTH_CLIENT_CONSUMER, OAUTH_CLIENT_UNIFIED } = require('./oauth-clients');
 const sourceName = Symbol('sourceName');
 
 function firstString(...values) {
@@ -55,6 +55,8 @@ function normalizeAccount(raw) {
   const oauthClient = unified
     ? OAUTH_CLIENT_UNIFIED
     : (normalizeOAuthClient(raw.oauthClient ?? raw.oauth_client) || OAUTH_CLIENT_CONSUMER);
+  const accountTrack = normalizeAccountTrack(raw.accountTrack ?? raw.account_track);
+  const rawAicodeGranted = raw.aicodeScopeGranted ?? raw.aicode_scope_granted;
   return {
     id: accountId(raw),
     ...(raw.bindingRevision ? { bindingRevision: String(raw.bindingRevision) } : {}),
@@ -70,6 +72,8 @@ function normalizeAccount(raw) {
     clientId: firstString(raw.clientId, raw.client_id),
     clientSecret: firstString(raw.clientSecret, raw.client_secret),
     oauthClient,
+    ...(accountTrack ? { accountTrack } : {}),
+    ...(typeof rawAicodeGranted === 'boolean' ? { aicodeScopeGranted: rawAicodeGranted } : {}),
     authMethod: firstString(raw.authMethod, raw.auth_method) || 'consumer',
     source: firstString(raw.source),
     enabled: raw.enabled !== false,
@@ -242,7 +246,7 @@ class AccountStore {
     const current = this.list().find(account => account.id === expected.id);
     if (!current || accountGrantGeneration(current) !== generation) return null;
     const tokens = {};
-    for (const key of ['accessToken', 'refreshToken', 'expiresAt', 'projectId', 'authMethod', 'oauthClient']) {
+    for (const key of ['accessToken', 'refreshToken', 'expiresAt', 'projectId', 'authMethod', 'oauthClient', 'accountTrack', 'aicodeScopeGranted']) {
       if (Object.hasOwn(updates, key)) tokens[key] = updates[key];
     }
     // No await between compare and atomic replace: concurrent operations in the

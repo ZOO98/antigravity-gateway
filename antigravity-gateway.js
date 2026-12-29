@@ -19,6 +19,7 @@ const {
   createChatTextEmitter,
   createResponsesTextEmitter,
   emitAnthropicStream,
+  emitAnthropicStreamError,
   emitChatStream,
   emitResponsesStream,
   sendSse,
@@ -95,6 +96,7 @@ const CONFIG_DIR = path.resolve(
     || path.join(os.homedir(), '.antigravity-gateway')
 );
 const RESPONSES_FAILURE = Symbol('responsesFailure');
+const ANTHROPIC_FAILURE = Symbol('anthropicFailure');
 
 function parseArgs(argv) {
   const result = {};
@@ -1198,6 +1200,12 @@ async function handleAnthropic(payload, req, res, signal) {
   let stopHeartbeat = null;
   const onAdmitted = () => { if (normalized.stream && !stopHeartbeat) stopHeartbeat = beginSse(res); };
   const liveEmitter = textStreamingAllowed(normalized, { direct: usesDirectTransport() }) ? createAnthropicTextEmitter(res, normalized.model || model) : null;
+  if (normalized.stream) {
+    res[ANTHROPIC_FAILURE] = (error) => {
+      if (liveEmitter) liveEmitter.fail(error);
+      else emitAnthropicStreamError(res, error);
+    };
+  }
   let result;
   try { result = await runTurnWithModelDiagnostic(normalized, model, signal, { ...identity, mediaScope: clientScope(req), publicBaseUrl: requestBaseUrl(req), ...streamStartHooks(req, onAdmitted), onDelta: liveEmitter?.onDelta, onThinkingDelta: normalized.includeThinking ? liveEmitter?.onThinkingDelta : undefined }); } finally { stopHeartbeat?.(); }
   SESSION_MANAGER.bindToolCalls(identity, result.toolCalls);
@@ -1384,9 +1392,10 @@ async function requestHandler(req, res) {
     else if (!res.destroyed) {
       try {
         if (route === '/v1/responses' && res[RESPONSES_FAILURE]) res[RESPONSES_FAILURE](error);
+        else if (protocol === 'anthropic' && res[ANTHROPIC_FAILURE]) res[ANTHROPIC_FAILURE](error);
+        else if (protocol === 'anthropic') emitAnthropicStreamError(res, error);
         else {
-          if (protocol === 'anthropic') sendSse(res, 'error', errorBody(error, protocol));
-          else sendSse(res, null, { type: 'error', error: errorBody(error, protocol).error });
+          sendSse(res, null, { type: 'error', error: errorBody(error, protocol).error });
           endStream(res);
         }
       } catch { res.destroy(); }
@@ -1506,9 +1515,12 @@ async function requestHandler(req, res) {
     }
     else if (route === '/v1/responses' && res[RESPONSES_FAILURE]) {
       res[RESPONSES_FAILURE](error);
+    } else if (protocol === 'anthropic' && res[ANTHROPIC_FAILURE]) {
+      res[ANTHROPIC_FAILURE](error);
+    } else if (protocol === 'anthropic') {
+      emitAnthropicStreamError(res, error);
     } else {
-      if (protocol === 'anthropic') sendSse(res, 'error', errorBody(error, protocol));
-      else sendSse(res, null, { type: 'error', error: errorBody(error, protocol).error });
+      sendSse(res, null, { type: 'error', error: errorBody(error, protocol).error });
       endStream(res);
     }
   } finally {
