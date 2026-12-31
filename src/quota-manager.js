@@ -555,14 +555,27 @@ class QuotaManager {
     const isCurrent = () => this.currentEntry(accountId)?.provider === provider;
     if (!isCurrent() || !this.usableEntry(this.currentEntry(accountId))) return null;
     try {
-      const token = await provider.access(AbortSignal.timeout(30_000));
-      const catalogRequestStartedAt = Date.now();
-      const [loadResult, modelsResult, usageResult] = await Promise.allSettled([
-        summaryOnly ? Promise.resolve(null) : fetchJson(provider, token, LOAD_PATH, { metadata: { ideType: 'ANTIGRAVITY' } }),
-        summaryOnly ? Promise.resolve(null) : fetchJson(provider, token, MODELS_PATH, provider.projectRequestBody?.() || {}),
-        fetchJson(provider, token, USAGE_PATH, provider.projectRequestBody?.() || {})
-      ]);
+      let token = await provider.access(AbortSignal.timeout(30_000));
+      const fetchBundle = async (bearerToken) => {
+        const startedAt = Date.now();
+        const settled = await Promise.allSettled([
+          summaryOnly ? Promise.resolve(null) : fetchJson(provider, bearerToken, LOAD_PATH, { metadata: { ideType: 'ANTIGRAVITY' } }),
+          summaryOnly ? Promise.resolve(null) : fetchJson(provider, bearerToken, MODELS_PATH, provider.projectRequestBody?.() || {}),
+          fetchJson(provider, bearerToken, USAGE_PATH, provider.projectRequestBody?.() || {})
+        ]);
+        return { startedAt, loadResult: settled[0], modelsResult: settled[1], usageResult: settled[2] };
+      };
+      let { startedAt: catalogRequestStartedAt, loadResult, modelsResult, usageResult } = await fetchBundle(token);
       if (!isCurrent() || !this.usableEntry(this.currentEntry(accountId))) return null;
+      const allFailed = (summaryOnly || (loadResult.status === 'rejected' && modelsResult.status === 'rejected')) && usageResult.status === 'rejected';
+      const has401 = allFailed && [loadResult, modelsResult, usageResult]
+        .some((result) => result.status === 'rejected' && Number(result.reason?.status) === 401);
+      if (has401) {
+        token = await provider.access(AbortSignal.timeout(30_000), true);
+        if (!isCurrent() || !this.usableEntry(this.currentEntry(accountId))) return null;
+        ({ startedAt: catalogRequestStartedAt, loadResult, modelsResult, usageResult } = await fetchBundle(token));
+        if (!isCurrent() || !this.usableEntry(this.currentEntry(accountId))) return null;
+      }
       if ((summaryOnly || (loadResult.status === 'rejected' && modelsResult.status === 'rejected')) && usageResult.status === 'rejected') {
         if (summaryOnly) throw usageResult.reason;
         let failure = usageResult.reason;

@@ -396,12 +396,19 @@ class LocalAgyAuthProvider {
       const form = new URLSearchParams(params);
       form.sort();
       let response;
+      let text;
       try {
         response = await this.fetchImpl(this.tokenEndpoint, { method: 'POST', headers: { 'user-agent': 'Go-http-client/2.0', 'content-type': 'application/x-www-form-urlencoded' }, body: form, signal });
+        text = await response.text();
       } catch (cause) {
-        throw new LocalAgyAuthError('本地 agy 登录态刷新请求失败。', { code: 'local_agy_refresh_failed', status: 502, cause });
+        const detail = firstString(cause?.message, cause?.code, cause?.name);
+        throw new LocalAgyAuthError('本地 agy 登录态刷新请求失败。', {
+          code: 'local_agy_refresh_failed',
+          status: 502,
+          ...(detail ? { details: detail } : {}),
+          cause
+        });
       }
-      const text = await response.text();
       let body = {};
       try { body = JSON.parse(text); } catch { /* try the next embedded client */ }
       return { response, text, body };

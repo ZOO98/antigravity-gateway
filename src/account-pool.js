@@ -28,9 +28,28 @@ const PREMIUM_TIERS = new Set(['ultra20x', 'ultra5x', 'paidPro']);
 const HYDROGEN_TIERS = new Set(['trialPro', 'free']);
 const TOS_RECHECK_INTERVAL_MS = Math.max(60_000, Number(process.env.ANTIGRAVITY_TOS_RECHECK_INTERVAL_MS) || 30 * 60_000);
 const TOS_RECHECK_COOLDOWN_MS = Math.max(60_000, Number(process.env.ANTIGRAVITY_TOS_RECHECK_COOLDOWN_MS) || 6 * 60 * 60_000);
+const AUTH_RECHECK_COOLDOWN_MS = Math.max(60_000, Number(process.env.ANTIGRAVITY_AUTH_RECHECK_COOLDOWN_MS) || 30 * 60_000);
+const AUTH_HARD_RECHECK_COOLDOWN_MS = Math.max(60_000, Number(process.env.ANTIGRAVITY_AUTH_HARD_RECHECK_COOLDOWN_MS) || 6 * 60 * 60_000);
 const KEEPALIVE_INTERVAL_MS = Math.max(60_000, Number(process.env.ANTIGRAVITY_KEEPALIVE_INTERVAL_MS) || 25 * 60_000);
 
 const TOS_RESTRICTION_PATTERN = /tos|terms\s+of\s+service|tos_violation|violation|access_denied|contact\s+(?:google\s+)?support|account\s+(?:has\s+been\s+)?(?:restricted|suspended|disabled|terminated|banned)|account_(?:restricted|disabled|suspended)|permanently_suspended|policy\s+violation|service_disabled|not\s+eligible\s+for/i;
+const TRANSIENT_NETWORK_PATTERN = /fetch failed|network|upstream_network_error|native_transport_|native upstream connection|connection\s+(?:failed|refused|reset|closed|aborted|timed?\s*out)|connect\s+error|timeout|timed?\s*out|etimedout|econnreset|econnrefused|econnaborted|ehostunreach|enetunreach|enotfound|eai_again|epipe|socket|tls|ssl|dns|proxy\s+(?:error|timeout|connect|auth)|bad\s+gateway|service\s+unavailable|gateway\s+timeout/i;
+const GEO_RESTRICTION_PATTERN = /user\s+location\s+is\s+not\s+supported/i;
+
+function collectErrorChain(error, maxDepth = 5) {
+  const parts = [];
+  const seen = new Set();
+  let cur = error;
+  for (let depth = 0; cur && typeof cur === 'object' && depth < maxDepth && !seen.has(cur); depth += 1) {
+    seen.add(cur);
+    if (cur.name) parts.push(String(cur.name));
+    if (cur.code !== undefined && cur.code !== '') parts.push(String(cur.code));
+    if (cur.message) parts.push(String(cur.message));
+    if (cur.details) parts.push(String(cur.details));
+    cur = cur.cause;
+  }
+  return parts.join(' ');
+}
 
 function tierPolicyForModel(model) {
   const id = String(model || '').replace(/^models\//, '').trim().toLowerCase();
@@ -55,19 +74,31 @@ function quotaReserveError() {
 function errorCategory(error) {
   if (isConversionError(error)) return 'request';
   const status = Number(error?.status) || 0;
-  const source = `${error?.code || ''} ${error?.message || ''} ${error?.details || ''} ${error?.cause?.code || ''} ${error?.cause?.message || ''}`;
-  if (error?.code === 'request_timeout' || error?.code === 'request_aborted' || /abort(?:ed|error)|请求已取消|网关请求超时/i.test(source)) return 'request';
+  const source = collectErrorChain(error);
+  if (error?.code === 'request_timeout' || error?.code === 'request_aborted' || error?.name === 'AbortError'
+    || /请求已取消|网关请求超时/i.test(source)
+    || (/\babort(?:ed|error)\b/i.test(source) && !/timeout|timed?\s*out/i.test(source))) {
+    return 'request';
+  }
   if (isModelCapacityFailure(status, error?.details)) return 'capacity';
   if (status === 429 || /resource.*exhausted|quota|rate.?limit/i.test(source)) return 'quota';
-  if (/fetch failed|network|timeout|timed out|econnreset|econnrefused|enotfound|eai_again|socket|tls|dns/i.test(source)) return 'transient';
-  if (status === 401 || status === 403 || (status >= 400 && status < 500 && /direct_refresh_failed/i.test(source)) || /invalid_grant|refresh token|auth.*missing|登录态|unauthenticated|permission.?denied|forbidden|verify\s*your\s*account|account.*verif|security.*challenge/i.test(source) || TOS_RESTRICTION_PATTERN.test(source)) return 'account';
-  if (status === 408 || status === 425 || status >= 500) return 'transient';
+  // 5xx / 407 / 408 / 425 and network/proxy/timeout failures are NEVER account
+  // credential invalidation, even when raised during OAuth token refresh.
+  if (status === 407 || status === 408 || status === 425 || status >= 500) return 'transient';
+  if (GEO_RESTRICTION_PATTERN.test(source)) return 'transient';
+  if (TRANSIENT_NETWORK_PATTERN.test(source)) return 'transient';
+  if (status === 401 || status === 403
+    || (status >= 400 && status < 500 && /(?:direct_refresh_failed|local_agy_refresh_failed)/i.test(source))
+    || /invalid_grant|refresh[_ ]token|local_agy_auth_missing|local_agy_auth_invalid|local_agy_refresh_missing|local_agy_client_credentials_missing|direct_auth_missing|direct_refresh_token_missing|direct_client_credentials_missing|auth.*missing|未找到本地\s*agy\s*登录态|本地\s*agy\s*登录态(?:缺少|没有可用)|unauthenticated|permission.?denied|forbidden|verify\s*your\s*account|account.*verif|security.*challenge/i.test(source)
+    || TOS_RESTRICTION_PATTERN.test(source)) {
+    return 'account';
+  }
   return 'request';
 }
 
 function accountHealth(error) {
   const status = Number(error?.status) || 0;
-  const source = `${error?.code || ''} ${error?.message || ''} ${error?.details || ''}`;
+  const source = collectErrorChain(error);
   if (/verify\s*your\s*account|account.*verif|security.*challenge|安全核验|验证.*账号/i.test(source)) {
     return {
       state: 'verification_required',
@@ -82,7 +113,7 @@ function accountHealth(error) {
       message: 'Google 拒绝该账号访问（TOS/风控受限）；该账号已暂停路由，仅在显式推理重检通过后恢复。'
     };
   }
-  if (status === 401 || /direct_refresh_failed|invalid_grant|refresh token|auth.*missing|登录态|unauthenticated/i.test(source)) {
+  if (status === 401 || /direct_refresh_failed|local_agy_refresh_failed|invalid_grant|refresh[_ ]token|auth.*missing|登录态|unauthenticated/i.test(source)) {
     return {
       state: 'authentication_error',
       reason: 'authentication_failed',
@@ -215,11 +246,14 @@ class AccountPool {
     this.reportDiagnostic('model_routes_loaded', null, this.modelRoutes.describe());
     // 单支撑模型的串行闸门（同账号同时只发一个上游请求，避开上游并发限流）。
     this.modelLocks = new Map();
+    this.softAvoid429 = new Map();
     this.modelCatalogsReady = false;
     this.modelCatalogDiscovery = null;
     this.tosRecheckTimer = null;
     this.tosRecheckRunning = false;
     this.lastTosAutoRecheckAt = new Map();
+    this.authRecheckRunning = false;
+    this.lastAuthAutoRecheckAt = new Map();
     this.loadState();
     this.reload();
     this.saveAccountTiersSnapshot();
@@ -274,8 +308,45 @@ class AccountPool {
     if (this.tosRecheckTimer) return;
     this.tosRecheckTimer = setInterval(() => {
       this.runTosAutoRecheck().catch(() => {});
+      this.runAuthAutoRecheck().catch(() => {});
     }, TOS_RECHECK_INTERVAL_MS);
     this.tosRecheckTimer.unref?.();
+  }
+
+  async runAuthAutoRecheck({ force = false } = {}) {
+    if (this.authRecheckRunning) return { checked: [], skipped: 'already_running' };
+    this.authRecheckRunning = true;
+    const checked = [];
+    try {
+      const now = this.now();
+      const targets = [...this.entries.values()].filter((entry) => {
+        if (!entry || (entry.account?.enabled === false && entry.account?.keepaliveOnly !== true)) return false;
+        if (entry.healthState !== 'authentication_error') return false;
+        if (force) return true;
+        const persistedLastError = this.health.get(entry.account.id)?.lastError || '';
+        const hardRevoked = /invalid_grant|expired\s+or\s+revoked|\brevoked\b/i.test(`${entry.lastError || ''} ${persistedLastError}`);
+        const cooldown = hardRevoked ? AUTH_HARD_RECHECK_COOLDOWN_MS : AUTH_RECHECK_COOLDOWN_MS;
+        const lastAttempt = this.lastAuthAutoRecheckAt.get(entry.account.id) || 0;
+        const sinceTs = Date.parse(entry.healthSince || '') || 0;
+        const last = Math.max(lastAttempt, sinceTs);
+        return !last || (now - last) >= cooldown;
+      });
+      for (const entry of targets) {
+        const id = entry.account.id;
+        this.lastAuthAutoRecheckAt.set(id, this.now());
+        try {
+          const res = await this.recheckAccount(id);
+          checked.push({ id, email: entry.account.email, recovered: Boolean(res?.recovered), unchanged: Boolean(res?.unchanged) });
+          this.reportDiagnostic('auth_auto_recheck_completed', entry.account, { recovered: Boolean(res?.recovered) });
+        } catch (err) {
+          checked.push({ id, email: entry.account.email, recovered: false, error: err?.message || String(err) });
+          this.reportDiagnostic('auth_auto_recheck_failed', entry.account, { error: err?.message || String(err) });
+        }
+      }
+      return { checked };
+    } finally {
+      this.authRecheckRunning = false;
+    }
   }
 
   async runTosAutoRecheck({ force = false } = {}) {
@@ -446,6 +517,7 @@ class AccountPool {
       entry.healthReason = activeHealth?.reason || '';
       entry.healthSince = activeHealth?.since || '';
       entry.healthMessage = activeHealth?.message || '';
+      if (activeHealth?.lastError && !entry.lastError) entry.lastError = activeHealth.lastError;
       if (activeHealth?.lastError) entry.lastError = activeHealth.lastError;
       next.set(account.id, entry);
       if (!previous || previous.provider !== entry.provider) changedEntries.push(entry);
@@ -611,17 +683,23 @@ class AccountPool {
         entry.account[key] = currentAccount[key];
       }
     }
+    const baseErrorText = String(publicUpstreamMessage(error) || error || '');
+    const detailText = error?.details ? String(error.details).trim() : '';
+    const lastErrorText = detailText && !baseErrorText.includes(detailText)
+      ? `${baseErrorText} (${detailText})`
+      : baseErrorText;
     const record = {
       ...health,
       since: new Date(this.now()).toISOString(),
       accountFingerprint: accountFingerprint(entry.account),
       grantGeneration: entry.grantGeneration,
-      lastError: String(publicUpstreamMessage(error) || error || '').slice(0, 1000)
+      lastError: lastErrorText.slice(0, 1000)
     };
     entry.healthState = record.state;
     entry.healthReason = record.reason;
     entry.healthSince = record.since;
     entry.healthMessage = record.message;
+    entry.lastError = record.lastError;
     entry.cooldownUntil = 0;
     this.health.set(entry.account.id, record);
     this.saveState();
@@ -1060,6 +1138,26 @@ class AccountPool {
     return output.concat(this.quotaRanks(model, this.eligible(model, excluded)).map(({ entry }) => entry));
   }
 
+  markSoftAvoid429(model, accountId, ttlMs = 60_000) {
+    if (!model || !accountId) return;
+    const now = this.now();
+    for (const [k, until] of this.softAvoid429) {
+      if (until <= now) this.softAvoid429.delete(k);
+    }
+    this.softAvoid429.set(`${model}\0${accountId}`, now + ttlMs);
+  }
+
+  isSoftAvoid429(model, accountId, now = this.now()) {
+    const key = `${model}\0${accountId}`;
+    const until = this.softAvoid429.get(key);
+    if (!until) return false;
+    if (until <= now) {
+      this.softAvoid429.delete(key);
+      return false;
+    }
+    return true;
+  }
+
   selectAccount(model, routingKey, excluded, { preferredAccountId = '', allowSticky = true, allowedIds } = {}) {
     const now = this.now();
     const bound = routingKey ? affinityBinding(this.sessions.get(routingKey), model, 'cloudcode') : null;
@@ -1076,7 +1174,9 @@ class AccountPool {
 
     const candidates = this.eligible(model, excluded, allowedIds).filter(entry => this.admission.available('cloudcode', entry.account.id));
     const alternatives = rotate ? candidates.filter(entry => entry.account.id !== bound.accountId) : candidates;
-    const ranks = this.quotaRanks(model, alternatives.length ? alternatives : candidates);
+    const baseCandidates = alternatives.length ? alternatives : candidates;
+    const nonSoftAvoided = baseCandidates.filter(entry => !this.isSoftAvoid429(model, entry.account.id, now));
+    const ranks = this.quotaRanks(model, nonSoftAvoided.length ? nonSoftAvoided : baseCandidates);
     this.cleanupSessions();
     if (!ranks.length) return null;
     return this.refreshSelectedAccount(this.weightedPickWithRanks(ranks), model);
@@ -1264,6 +1364,8 @@ class AccountPool {
         if (!responseSeen) this.usageStore?.recordUpstream({ accountId: entry.account.id, model, success: false, count: true });
         if (error.status === 429 && ['direct_upstream_error', 'direct_image_upstream_error'].includes(error.code)
           && !(error.accountRateLimit ?? hasAccountRateLimitEvidence(upstreamError(error.details)))) {
+          if (routingKey && options.bindRouting !== false) this.deleteSession(routingKey, model, entry.account.id);
+          this.markSoftAvoid429(model, entry.account.id);
           throw error;
         }
         const category = errorCategory(error);

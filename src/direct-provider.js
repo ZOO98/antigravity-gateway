@@ -823,18 +823,25 @@ class DirectAntigravityProvider {
     }
     if (!candidates.length) throw new DirectProviderError('无法从本地 agy 安装中发现 OAuth 客户端配置。', { code: 'direct_client_credentials_missing', status: 401 });
     let lastStatus = 401;
+    let lastDetails = '';
     const postToken = async (candidate, reqScope) => {
       const params = { client_id: candidate.clientId, client_secret: candidate.clientSecret, grant_type: 'refresh_token', refresh_token: refreshToken };
       if (reqScope) params.scope = reqScope;
       const form = new URLSearchParams(params);
       form.sort();
       let response;
+      let text;
       try {
         response = await this.fetchImpl(TOKEN_ENDPOINT, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: form, signal });
+        text = await readBody(response);
       } catch (error) {
-        throw new DirectProviderError('Antigravity OAuth token 刷新请求失败。', { code: 'direct_refresh_failed', status: 502, cause: error });
+        throw new DirectProviderError('Antigravity OAuth token 刷新请求失败。', {
+          code: 'direct_refresh_failed',
+          status: 502,
+          details: redact(error?.message || error?.code || error?.name || ''),
+          cause: error
+        });
       }
-      const text = await readBody(response);
       let body = {};
       try { body = JSON.parse(text || '{}'); } catch { /* try the next embedded client */ }
       return { response, text, body };
@@ -849,6 +856,7 @@ class DirectAntigravityProvider {
         ({ response, text, body } = await postToken(candidate, requestedScope));
       }
       lastStatus = response.status;
+      lastDetails = firstString(body.error_description, body.error);
       const accessToken = String(body.access_token || body.accessToken || '').trim();
       if (response.ok && accessToken) {
         if (updateTokens) {
@@ -863,7 +871,11 @@ class DirectAntigravityProvider {
       }
       if (response.status >= 500) break;
     }
-    throw new DirectProviderError('Antigravity OAuth token 刷新失败。', { code: 'direct_refresh_failed', status: lastStatus });
+    throw new DirectProviderError('Antigravity OAuth token 刷新失败。', {
+      code: 'direct_refresh_failed',
+      status: lastStatus,
+      ...(lastDetails ? { details: lastDetails } : {})
+    });
   }
 
   async exchangeAICodeToken(signal) {
@@ -885,7 +897,8 @@ class DirectAntigravityProvider {
         return this.accessToken;
       } catch (error) {
         if (!(error instanceof LocalAgyAuthError)) throw error;
-        throw new DirectProviderError(error.message, { code: error.code, status: error.status, details: error.details, cause: error });
+        const details = firstString(error.details, error.cause?.message, error.cause?.code, error.cause?.name) || undefined;
+        throw new DirectProviderError(error.message, { code: error.code, status: error.status, details, cause: error });
       }
     }
     const auth = this.loadAuth();
@@ -1070,30 +1083,40 @@ class DirectAntigravityProvider {
   }
 
   async discoverModels(signal) {
-    const token = await this.access(signal);
+    let token = await this.access(signal);
     let lastError, accountError;
+    let refreshed = false;
     for (const base of this.baseUrls()) {
-      try {
-        const requestStartedAt = Date.now();
-        const modelsUrl = `${base}${MODELS_PATH}`;
-        const response = await this.fetchImpl(modelsUrl, {
-          method: 'POST',
-          headers: this.cloudCodeHeaders(token, {}, modelsUrl),
-          body: JSON.stringify(this.projectRequestBody()),
-          signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(MODEL_DISCOVERY_TIMEOUT_MS)]) : AbortSignal.timeout(MODEL_DISCOVERY_TIMEOUT_MS)
-        });
-        const text = await readBody(response);
-        if (!response.ok) throw new DirectProviderError('Antigravity 模型目录查询失败。', {
-          code: 'direct_model_discovery_failed', status: response.status, details: upstreamErrorMessage(text)
-        });
-        let body;
-        try { body = JSON.parse(text); }
-        catch (cause) { throw new DirectProviderError('Antigravity 模型目录响应不是 JSON。', { code: 'direct_model_catalog_invalid', status: 502, cause }); }
-        return this.recordDiscoveredModels(body, requestStartedAt);
-      } catch (error) {
-        signal?.throwIfAborted();
-        lastError = error;
-        if (error.status === 401 || error.status === 403) accountError ||= error;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          const requestStartedAt = Date.now();
+          const modelsUrl = `${base}${MODELS_PATH}`;
+          const response = await this.fetchImpl(modelsUrl, {
+            method: 'POST',
+            headers: this.cloudCodeHeaders(token, {}, modelsUrl),
+            body: JSON.stringify(this.projectRequestBody()),
+            signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(MODEL_DISCOVERY_TIMEOUT_MS)]) : AbortSignal.timeout(MODEL_DISCOVERY_TIMEOUT_MS)
+          });
+          if (response.status === 401 && !refreshed) {
+            refreshed = true;
+            await response.body?.cancel?.().catch(() => {});
+            token = await this.access(signal, true);
+            continue;
+          }
+          const text = await readBody(response);
+          if (!response.ok) throw new DirectProviderError('Antigravity 模型目录查询失败。', {
+            code: 'direct_model_discovery_failed', status: response.status, details: upstreamErrorMessage(text)
+          });
+          let body;
+          try { body = JSON.parse(text); }
+          catch (cause) { throw new DirectProviderError('Antigravity 模型目录响应不是 JSON。', { code: 'direct_model_catalog_invalid', status: 502, cause }); }
+          return this.recordDiscoveredModels(body, requestStartedAt);
+        } catch (error) {
+          signal?.throwIfAborted();
+          lastError = error;
+          if (error.status === 401 || error.status === 403) accountError ||= error;
+          break;
+        }
       }
     }
     // A temporary metadata outage may retain an actual previous catalog,
