@@ -36,6 +36,7 @@ const { assertGenerationCompatibility, requiresToolSignature, hasActiveThinking,
 const { CAPTURED_IMAGE_MODEL, DEFAULT_IMAGE_MODEL, IMAGE_ASPECT_RATIOS, imageModelName, assertImageModel } = require('./image-model-config');
 const { validateSearchParameters, searchRequest, parseSearchResponse } = require('./antigravity-server-search');
 const { sanitizeClientIdentity } = require('./client-identity');
+const { sanitizeUpstreamRequest } = require('./upstream-prompt-sanitizer');
 const { prepareStructuredOutput, prepareStructuredOutputAsync, finishResultAsync, finishResponse } = require('./agy-structured-output');
 const { nativeClientToolResponse, attachClientToolResult } = require('./agy-tool-results');
 const { runSync, runAsync } = require('./schema-steps');
@@ -542,13 +543,16 @@ function* buildDirectRequestSteps(normalized, model, projectId, sessionId, repai
   native.clientInstructionEnvelope = envelopeClientInstructions(request, envelopeSource.system,
     envelopeProfile, model, envelopeSource);
   if (native.clientInstructionEnvelope) native.context.contents = request.contents;
-  recordConversionSummary(normalized, request, {
+  const sanitizedUpstream = sanitizeUpstreamRequest(request);
+  const wireRequest = sanitizedUpstream.request;
+  native.upstreamPromptSanitizeRules = sanitizedUpstream.rules;
+  recordConversionSummary(normalized, wireRequest, {
     identityClient: identity.metadata.profile?.client || envelopeProfile?.client || null,
     clientProfile: native.clientProfile || native.identityClientProfile || null,
     envelopeApplied: native.clientInstructionEnvelope,
     toolRecords: native.toolAdapter?.records
   });
-  return agentEnvelope({ ...request, model, project: projectId, state, metadata: native.modelInfo, now: native.now,
+  return agentEnvelope({ ...wireRequest, model, project: projectId, state, metadata: native.modelInfo, now: native.now,
     step: native.context.step, requestType: native.checkpoint ? 'checkpoint' : 'agent' });
 }
 
